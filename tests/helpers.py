@@ -30,6 +30,7 @@ class World:
         self.alive = set()
         self.conf = {}
         self.ttys = {}
+        self.apps = {}
         self._pid = 40000
 
     def close(self):
@@ -113,6 +114,7 @@ class World:
             now=lambda: self.t,
             live_pids=lambda pids: {p for p in pids if p in self.alive},
             tty_of=lambda pid: self.ttys.get(pid) if pid in self.alive else None,
+            app_of=lambda pid: self.apps.get(pid, ""),
             conf=dict(self.conf),
         )
 

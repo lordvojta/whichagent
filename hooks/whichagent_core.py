@@ -64,13 +64,14 @@ class Context:
     """Everything the core touches outside itself, so tests can replace it."""
 
     def __init__(self, claude_dir=None, state_dir=None, vscode_dir=None,
-                 now=None, live_pids=None, tty_of=None, conf=None):
+                 now=None, live_pids=None, tty_of=None, app_of=None, conf=None):
         self.claude_dir = claude_dir or f"{HOME}/.claude/sessions"
         self.state_dir = state_dir or f"{HOME}/.claude/cache/whichagent/state"
         self.vscode_dir = vscode_dir or f"{HOME}/.claude/cache/whichagent/vscode"
         self.now = now or time.time
         self.live_pids = live_pids or live_pids_from_ps
         self.tty_of = tty_of or tty_of_pid
+        self.app_of = app_of or app_of_pid
         self.conf = conf if conf is not None else {}
 
     @classmethod
@@ -153,6 +154,44 @@ def tty_of_pid(pid):
     if not out or out in ("??", "?", "-"):
         return None
     return out if out.startswith("/dev/") else f"/dev/{out}"
+
+
+def app_of_pid(pid):
+    """The app bundle a process runs under, by walking its ancestry: the first
+    ancestor whose executable lives inside an .app. One ps call."""
+    try:
+        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,comm="], capture_output=True,
+                             text=True, timeout=3).stdout
+    except Exception:
+        return ""
+    parent, comm = {}, {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            parent[int(parts[0])], comm[int(parts[0])] = int(parts[1]), parts[2]
+    p = int(pid)
+    for _ in range(32):
+        c = comm.get(p, "")
+        if ".app/" in c:
+            return c
+        p = parent.get(p, 1)
+        if p <= 1:
+            break
+    return ""
+
+
+def host_from_app(path):
+    if "Visual Studio Code" in path:
+        return "vscode"
+    if "Cursor.app" in path or "Windsurf.app" in path or "VSCodium.app" in path:
+        return "vscode-fork"
+    if "Terminal.app" in path:
+        return "terminal"
+    if "iTerm" in path:
+        return "iterm"
+    if "Warp.app" in path:
+        return "warp"
+    return "unknown"
 
 
 # ------------------------------------------------------------ claude sessions
@@ -741,6 +780,14 @@ def _window_for(ctx, tty, cwd):
 def _target(ctx, sid, pid, rec, row=None):
     where = (rec or {}).get("where") or (row or {}).get("where") or {}
     host = host_of(where)
+    if host == "unknown" and pid:
+        # No hook has recorded this session yet (it predates the install, say).
+        # Its process tree still says which app it runs in.
+        app = ctx.app_of(pid)
+        host = host_from_app(app)
+        m = re.match(r"(.*?\.app)/", app)
+        if m and host in ("vscode", "vscode-fork"):
+            where = {**where, "app": m.group(1)}
     tty = ctx.tty_of(pid) if pid else None
     cwd = (row or {}).get("cwd") or (rec or {}).get("cwd") or ""
     t = {"kind": host if host in ("vscode", "terminal", "iterm") else "app",

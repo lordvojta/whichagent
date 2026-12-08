@@ -144,6 +144,18 @@ class Tails:
     def __init__(self):
         self.pos = {}
         self.last = {}
+        self.paths = {}
+
+    def path_for(self, sid, rec):
+        """The transcript a hook reported, else the one named after the
+        session id (a session no hook has run for yet)."""
+        if rec.get("transcript"):
+            return rec["transcript"]
+        if sid not in self.paths:
+            import glob
+            hits = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
+            self.paths[sid] = hits[0] if hits else ""
+        return self.paths[sid]
 
     def update(self, sid, path):
         if not path:
@@ -176,7 +188,9 @@ class Tails:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(d, dict) or d.get("isSidechain"):
+            # Only the assistant's own words: user records carry task
+            # notifications and tool results that read like gibberish here.
+            if not isinstance(d, dict) or d.get("isSidechain") or d.get("type") != "assistant":
                 continue
             content = (d.get("message") or {}).get("content")
             if not isinstance(content, list):
@@ -201,7 +215,7 @@ def dash(rows, ctx, tails):
     tw = max(20, cols - (4 + 2 + nw + 2 + 5 + 2))
     for r in live:
         rec = core.load_record(ctx, r["sid"]) or {}
-        said = tails.update(r["sid"], rec.get("transcript"))
+        said = tails.update(r["sid"], tails.path_for(r["sid"], rec))
         text = text_of(r) if r["state"] != "working" else said
         text = text or said
         mark, colour, _ = look(r)

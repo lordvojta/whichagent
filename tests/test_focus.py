@@ -104,6 +104,15 @@ class Focus(unittest.TestCase):
         t = self.w.focus(sid=A)
         self.assertEqual((t["kind"], t["tty"]), ("terminal", tty))
 
+    def test_a_session_with_no_record_yet_is_placed_by_its_process_tree(self):
+        # Started before whichagent was installed: no hook has run for it, so
+        # nothing was recorded. Its own process ancestry still says where it is.
+        pid = self.w.start(A)
+        self.w.apps[pid] = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+        self.w.vscode_window(9002, ["/work/acme-web"], [self.w.tty(A)])
+        t = self.w.focus(sid=A)
+        self.assertEqual((t["kind"], t["window"]["pid"]), ("vscode", 9002))
+
     def test_an_empty_slot_resolves_to_nothing(self):
         self.assertEqual(self.w.focus(slot=3)["kind"], "none")
 
