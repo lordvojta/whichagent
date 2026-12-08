@@ -75,13 +75,15 @@ if [ "$UNINSTALL" = 1 ]; then
   [ "$DRY" = 1 ] && say "would stop the menu bar item" || stop_agentbar
   run rm -f "$AGENT_PLIST"
   run pkill -x agenthud || true
+  # Files only, by name: a folder such as __pycache__ may hold other hooks' caches.
   for f in "$REPO"/hooks/* $OBSOLETE whichagent; do
     n="$(basename "$f")"
-    [ -e "$HOOKS/$n" ] && run rm -rf "$HOOKS/$n"
+    [ -f "$HOOKS/$n" ] && run rm -f "$HOOKS/$n"
   done
   run rm -f "$SOUNDS/agenthud" "$SOUNDS/hitplay" "$SOUNDS/agentbar"
   run rm -rf "$CACHE/whichagent" "$CACHE/agent-state" "$CACHE/agent-sessions" "$CACHE/agent-icons"
-  say "removed. settings.json was backed up; agent-sound.conf was left alone."
+  if [ "$DRY" = 1 ]; then say "dry run: nothing was removed"
+  else say "removed. settings.json was backed up; agent-sound.conf was left alone."; fi
   say "the VS Code extension stays until you remove it: code --uninstall-extension local.claude-terminal-focus"
   exit 0
 fi
