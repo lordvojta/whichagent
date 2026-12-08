@@ -6,8 +6,8 @@ Order of preference:
   2. A generated identicon, so a repo with no artwork still gets a stable,
      recognisable image rather than nothing.
 
-Results are cached per repo under $TMPDIR/agent-sound/icons and reused until the
-source file changes, because this runs on every notification.
+Results are cached per repo under ~/.claude/cache/agent-icons, reused until the
+source file changes, and pruned after 30 days unused.
 
 Usage: agent-icon.py <repo-root>   ->  prints a png path, or nothing on failure.
 """
@@ -316,45 +316,89 @@ def find_source(repo_root):
     return find_html_icon(repo_root)
 
 
-def main():
-    if len(sys.argv) < 2:
-        return 2
-    repo = os.path.realpath(sys.argv[1])
+# A cached result is trusted for this long before the repo is searched again.
+# The search is dozens of stats and an HTML scan, and it used to run on every
+# single banner, before the cache was even looked at.
+RECHECK = 600
+
+# Icons for repos not seen in this long are deleted, so the cache cannot grow
+# without bound on a machine that touches dozens of projects.
+PRUNE_AFTER = 30 * 86400
+
+
+def _prune(d):
+    marker = os.path.join(d, ".pruned")
+    try:
+        if os.path.exists(marker) and \
+                os.path.getmtime(marker) > __import__("time").time() - 86400:
+            return
+        with open(marker, "w"):
+            pass
+        cutoff = __import__("time").time() - PRUNE_AFTER
+        for n in os.listdir(d):
+            p = os.path.join(d, n)
+            if not n.startswith(".") and os.path.getmtime(p) < cutoff:
+                os.unlink(p)
+    except OSError:
+        pass
+
+
+def icon_path(repo_root):
+    """A png for this repo: its own artwork if it has any, else an identicon.
+    Empty string on failure."""
+    if not repo_root:
+        return ""
+    import time
+    repo = os.path.realpath(repo_root)
     key = hashlib.sha1(repo.encode()).hexdigest()[:16]
-    out = os.path.join(cache_dir(), f"{key}.png")
+    d = cache_dir()
+    out = os.path.join(d, f"{key}.png")
+    stamp = os.path.join(d, f"{key}.src")
+
+    try:
+        if os.path.exists(out) and time.time() - os.path.getmtime(stamp) < RECHECK:
+            os.utime(out)          # recently used: keep it out of the prune
+            return out
+    except OSError:
+        pass
 
     found = find_source(repo)
     src, want = found if found else (None, "identicon")
-    stamp = os.path.join(cache_dir(), f"{key}.src")
 
-    # Reuse the cached png unless the source changed.
     if os.path.exists(out):
         try:
             with open(stamp) as f:
                 if f.read() == want:
-                    print(out)
-                    return 0
+                    os.utime(stamp)
+                    os.utime(out)
+                    return out
         except OSError:
             pass
 
-    result = None
-    if src:
-        result = convert(src, out)
+    result = convert(src, out) if src else None
     if not result:
         result = identicon(repo, out)
-
     try:
         with open(stamp, "w") as f:
             f.write(want)
     except OSError:
         pass
-
+    _prune(d)
     if result:
         try:
             os.chmod(result, 0o644)   # readable by the notification service
         except OSError:
             pass
-        print(result)
+        return result
+    return ""
+
+
+def main():
+    if len(sys.argv) < 2:
+        return 2
+    p = icon_path(sys.argv[1])
+    if p:
+        print(p)
         return 0
     return 1
 

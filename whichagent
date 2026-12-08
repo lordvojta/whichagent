@@ -1,83 +1,57 @@
 #!/usr/bin/env python3
-"""whichagent: what are my agents doing, and which ones want me.
+"""whichagent: which Claude Code session needs you, what it wants, take me there.
 
-    whichagent            the board
-    whichagent count      how many need action, for the menu bar
-    whichagent json       machine readable
-    whichagent focus <n>  jump to the nth row
-    whichagent watch      the board, refreshing in place
-    whichagent dash       what every agent is actually doing, live
-    whichagent dash --once  one snapshot and exit
-
-Joins two directories that are deliberately kept apart:
-
-  ~/.claude/cache/agent-sessions   where a session lives (tty, host, cwd)
-  ~/.claude/cache/agent-state      what a session is doing (state, reason, since)
-
-They are separate because agent-focus.sh treats every file in its own directory
-as a session record, so a sibling state file there would appear as a phantom
-session in the focus fallback.
+    whichagent                 the board
+    whichagent watch           the board, redrawn whenever something changes
+    whichagent dash [--once]   what every session is doing, in its own words
+    whichagent focus <n>       jump to the session numbered n (same as ⌘⌃n)
+    whichagent focus --latest  jump to the session that asked most recently (⌘⌃↩)
+    whichagent focus --sid ID  jump to one session by id
+    whichagent resume ID       reopen an ended session in a new terminal
+    whichagent json            the board, machine readable (menu bar, scripts)
+    whichagent hook            Claude Code hook entry point (reads the payload on stdin)
+    whichagent doctor          check that every part is wired up
 """
 
-import glob
 import json
 import os
+import select
 import shutil
-import subprocess
 import sys
 import time
 
-HOME = os.path.expanduser("~")
-SESSIONS = os.environ.get("AGENT_SESSION_DIR", f"{HOME}/.claude/cache/agent-sessions")
-STATE = os.environ.get("AGENT_STATE_DIR", f"{HOME}/.claude/cache/agent-state")
-FOCUS = f"{HOME}/.claude/hooks/agent-focus.sh"
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in (HERE, os.path.join(HERE, "hooks")):
+    if os.path.isfile(os.path.join(d, "whichagent_core.py")):
+        sys.path.insert(0, d)
+        break
 
-# Only these block progress. A finished turn is waiting too, but it is not
-# stopping you, and counting it would make the badge read 20-odd, which is
-# wallpaper rather than information.
-BLOCKING = ("plan", "permission", "idle")
+import whichagent_core as core  # noqa: E402
 
 C = {
     "dim": "\033[2m", "bold": "\033[1m", "off": "\033[0m",
     "red": "\033[38;5;203m", "amber": "\033[38;5;215m",
     "blue": "\033[38;5;111m", "green": "\033[38;5;114m",
-    "grey": "\033[38;5;244m",
+    "grey": "\033[38;5;244m", "violet": "\033[38;5;141m",
 }
 if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
     C = {k: "" for k in C}
 
-
-def read_kv(path):
-    try:
-        with open(path) as f:
-            return dict(
-                line.rstrip("\n").split("=", 1)
-                for line in f
-                if "=" in line and not line.startswith("#")
-            )
-    except OSError:
-        return {}
-
-
-def sweep():
-    """Let agent-state.sh gc decide what is alive, then trust the directory.
-
-    Liveness is deliberately not re-implemented here. The menu bar counts files
-    in the same directory without any liveness logic of its own, so if this
-    filtered independently the badge and the board could disagree about what is
-    running. One authority, consulted before reading.
-    """
-    gc = os.path.join(HOME, ".claude", "hooks", "agent-state.sh")
-    if os.path.exists(gc):
-        try:
-            subprocess.run(["bash", gc, "gc"], timeout=10,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+LOOK = {
+    # state/reason -> (mark, colour, label)
+    "question":   ("●", "amber", "asks you"),
+    "permission": ("●", "red", "permission"),
+    "plan":       ("●", "blue", "plan ready"),
+    "finished":   ("●", "green", "finished"),
+    "background": ("◐", "violet", "background"),
+    "working":    ("▸", "green", "working"),
+    "idle":       ("○", "grey", "idle"),
+    "parked":     ("◌", "grey", "parked"),
+}
 
 
 def ago(seconds):
-    s = int(seconds)
+    s = int(seconds or 0)
     if s < 60:
         return f"{s}s"
     if s < 3600:
@@ -87,258 +61,336 @@ def ago(seconds):
     return f"{s // 86400}d"
 
 
-def collect():
-    sweep()
-    now = time.time()
-    rows = []
-    try:
-        names = os.listdir(STATE)
-    except OSError:
-        names = []
-
-    for sid in names:
-        if sid.startswith("."):
-            continue
-        st = read_kv(os.path.join(STATE, sid))
-        if not st:
-            continue
-        sess = read_kv(os.path.join(SESSIONS, sid))
-        cwd = sess.get("CWD") or st.get("CWD") or ""
-        state = st.get("STATE", "working")
-        reason = st.get("REASON", "")
-        rows.append(
-            {
-                "sid": sid,
-                "project": os.path.basename(cwd) or "(unknown)",
-                "cwd": cwd,
-                "state": state,
-                "reason": reason,
-                "since": now - float(st.get("SINCE") or now),
-                "host": sess.get("HOST", ""),
-                "blocking": state == "waiting" and reason in BLOCKING,
-            }
-        )
-
-    # Blocking first, then finished, then working. Oldest first inside each
-    # band: the one you have neglected longest is the one to surface.
-    def key(r):
-        band = 0 if r["blocking"] else (1 if r["state"] == "waiting" else 2)
-        return (band, -r["since"])
-
-    return sorted(rows, key=key)
+def look(r):
+    key = r["reason"] if r["state"] in ("needs_you",) else r["state"]
+    return LOOK.get(key, LOOK["idle"])
 
 
-PROJECTS = os.environ.get("CLAUDE_PROJECTS_DIR", f"{HOME}/.claude/projects")
-
-# Only the end of a transcript is ever read. "What is it doing right now" lives
-# at the tail by definition, and these files reach several MB: reading them
-# whole would turn a 0.15s scan of fifty sessions into tens of seconds.
-TAIL_BYTES = 200_000
-
-# A session whose transcript was written this recently is demonstrably working,
-# whatever the state file says. `waiting` is only cleared by UserPromptSubmit,
-# so an agent that resumes for any other reason (permission granted inline, a
-# loop continuing, a subagent returning) stays flagged as stuck forever. Recent
-# output is proof it is not.
-FRESH = 45
+def text_of(r):
+    if r["state"] == "background":
+        tasks = r.get("background") or []
+        names = ", ".join(t["what"] for t in tasks if t.get("what"))
+        n = len(tasks)
+        head = f"{n} task{'s' if n != 1 else ''} running"
+        return f"{head}: {names}" if names else head
+    if r["state"] in ("needs_you", "parked"):
+        return r.get("detail") or r.get("said") or ""
+    return ""
 
 
-def activity(window=3600):
-    """What each live session is doing, from the tail of its transcript."""
-    now = time.time()
-    out = {}
-    for path in glob.glob(f"{PROJECTS}/**/*.jsonl", recursive=True):
-        try:
-            st = os.stat(path)
-        except OSError:
-            continue
-        if now - st.st_mtime > window:
-            continue
-        try:
-            with open(path, "rb") as f:
-                if st.st_size > TAIL_BYTES:
-                    f.seek(-TAIL_BYTES, os.SEEK_END)
-                    f.readline()           # discard the partial line seek landed in
-                chunk = f.read().decode("utf-8", "replace")
-        except OSError:
-            continue
-
-        sid = os.path.basename(path)[:-6]
-        rec = {"sid": sid, "idle": now - st.st_mtime, "cwd": "", "branch": "",
-               "text": "", "tools": [], "sidechain": False}
-        for line in chunk.splitlines():
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            rec["cwd"] = d.get("cwd") or rec["cwd"]
-            rec["branch"] = d.get("gitBranch") or rec["branch"]
-            if d.get("isSidechain"):
-                rec["sidechain"] = True
-            m = d.get("message") or {}
-            for c in (m.get("content") or []):
-                if not isinstance(c, dict):
-                    continue
-                if c.get("type") == "tool_use":
-                    rec["tools"].append(c.get("name") or "?")
-                elif c.get("type") == "text" and c.get("text", "").strip():
-                    # First line only: the rest is usually a long explanation,
-                    # and the opening sentence is what reads as a status.
-                    rec["text"] = c["text"].strip().split("\n")[0]
-        out[sid] = rec
-    return out
+def summary(rows, ctx):
+    waiting = [r for r in rows if r["state"] == "needs_you"]
+    parked = [r for r in rows if r["state"] == "parked"]
+    oldest = max((r["waited"] for r in waiting), default=0)
+    # When the next finish will cross into "parked": the only moment the badge
+    # changes without any event, so the menu bar can wake exactly then.
+    nxt = min((r["wait_since"] + ctx.park_after for r in waiting
+               if r["reason"] == "finished" and r["wait_since"]), default=None)
+    return {"needs_you": len(waiting), "parked": len(parked),
+            "working": sum(1 for r in rows if r["state"] in ("working", "background")),
+            "total": len(rows), "oldest": oldest,
+            "oldest_since": min((r["wait_since"] for r in waiting if r["wait_since"]), default=None),
+            "next_change": nxt}
 
 
-def dash(window=3600):
-    """Situational view: what is happening, and what is stuck."""
-    acts = activity(window)
-    states = {r["sid"]: r for r in collect()}
+def board(rows, ctx):
+    s = summary(rows, ctx)
+    cols = shutil.get_terminal_size((140, 40)).columns
+    if not rows:
+        print(f"\n  {C['dim']}no Claude Code sessions running{C['off']}\n")
+        return
+    head = f"{s['needs_you']} need{'s' if s['needs_you'] == 1 else ''} you" if s["needs_you"] else "nothing waiting"
+    extra = f"{s['working']} working   {s['total'] - s['needs_you'] - s['working'] - s['parked']} idle"
+    if s["parked"]:
+        extra += f"   {s['parked']} parked"
+    print(f"\n  {C['bold']}{head}{C['off']}{C['dim']}   {extra}{C['off']}\n")
 
-    rows = []
-    for sid, a in acts.items():
-        # Subagents are not sessions you can go back to, and they would triple
-        # the row count on any session running agents in parallel.
-        if a["sidechain"]:
-            continue
-        st = states.get(sid, {})
-        blocking = st.get("blocking", False)
-        state = st.get("state", "")
-        if blocking and a["idle"] < FRESH:
-            blocking, state = False, "working"
-        rows.append({**a,
-                     "project": os.path.basename(a["cwd"] or "") or "?",
-                     "state": state,
-                     "reason": st.get("reason", ""),
-                     "blocking": blocking,
-                     "since": st.get("since", 0)})
+    nw = min(max((len(r["name"]) for r in rows), default=8), 30)
+    pw = min(max((len(r["project"]) for r in rows), default=6), 16)
+    bw = min(max((len(r["branch"]) for r in rows), default=4), 18)
+    fixed = 4 + 2 + nw + 2 + pw + 2 + bw + 2 + 11 + 2 + 5 + 2
+    tw = max(10, cols - fixed)
 
-    # Stuck first, then most recently active: the top of the screen is for
-    # things wanting attention, not for whatever happened to tick last.
-    rows.sort(key=lambda r: (0 if r["blocking"] else 1, r["idle"]))
-
-    cols = shutil.get_terminal_size((150, 40)).columns
-    blocking = sum(1 for r in rows if r["blocking"])
-    head = f"{blocking} need you" if blocking else "nothing waiting"
-    print(f"\n  {C['bold']}{head}{C['off']}"
-          f"{C['dim']}   {len(rows)} agents active{C['off']}\n")
-
-    pw = min(max((len(r["project"]) for r in rows), default=7), 16)
-    bw = min(max((len(r["branch"]) for r in rows), default=6), 20)
-    used = 2 + 2 + pw + 2 + bw + 2 + 5 + 2
-    tw = max(20, cols - used - 2)
-
+    last_band = None
     for r in rows:
-        if r["blocking"]:
-            mark, colour = "●", ("red" if r["reason"] == "permission" else "blue")
-        elif r["state"] == "waiting":
-            mark, colour = "○", "grey"
-        else:
-            mark, colour = "▸", "green"
-        idle = ago(r["idle"])
-        text = r["text"] or (" → ".join(r["tools"][-2:]) if r["tools"] else "")
+        band = r["state"] if r["state"] != "needs_you" else "needs"
+        if last_band is not None and band != last_band and last_band == "needs":
+            print()
+        last_band = band
+        mark, colour, label = look(r)
+        num = f"{r['slot']:>2}" if r["slot"] else "  "
+        age = ago(r["waited"]) if r["state"] in ("needs_you", "parked") else ""
+        text = text_of(r)
         if len(text) > tw:
             text = text[: tw - 1] + "…"
-        print(f"  {C[colour]}{mark}{C['off']} "
-              f"{r['project'][:pw]:<{pw}}  "
-              f"{C['dim']}{r['branch'][:bw]:<{bw}}{C['off']}  "
-              f"{C['dim']}{idle:>5}{C['off']}  {text}")
+        name = r["name"][:nw]
+        print(f"  {C['bold']}{num}{C['off']} {C[colour]}{mark}{C['off']} "
+              f"{name:<{nw}}  {C['dim']}{r['project'][:pw]:<{pw}}  {r['branch'][:bw]:<{bw}}{C['off']}  "
+              f"{C[colour]}{label:<11}{C['off']}  {C['dim']}{age:>5}{C['off']}  {text}")
+    if s["needs_you"]:
+        print(f"\n  {C['dim']}whichagent focus <n>, or ⌘⌃<n> from anywhere{C['off']}")
     print()
 
 
-LABEL = {
-    "permission": ("needs permission", "red"),
-    "plan": ("plan ready", "blue"),
-    "idle": ("waiting on you", "amber"),
-    "finished": ("finished", "grey"),
-    "": ("working", "green"),
-}
+# ---------------------------------------------------------------------- dash
+
+class Tails:
+    """The last thing each live session said, read incrementally.
+
+    Only the transcripts of sessions that are running are opened, and only the
+    bytes appended since the previous look are read, so a redraw costs what
+    changed rather than the size of every transcript on the machine."""
+
+    def __init__(self):
+        self.pos = {}
+        self.last = {}
+
+    def update(self, sid, path):
+        if not path:
+            return self.last.get(sid, "")
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return self.last.get(sid, "")
+        start = self.pos.get(path)
+        fresh = start is None or start > size
+        if fresh:
+            start = max(0, size - 200_000)
+        if start >= size:
+            return self.last.get(sid, "")
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                chunk = f.read()
+        except OSError:
+            return self.last.get(sid, "")
+        skip = 0
+        if fresh and start > 0:            # landed mid-line: drop the fragment
+            skip = chunk.find(b"\n") + 1
+        end = chunk.rfind(b"\n")
+        if end < skip:
+            return self.last.get(sid, "")
+        self.pos[path] = start + end + 1   # a half-written last line is reread next time
+        for line in chunk[skip:end + 1].decode("utf-8", "replace").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("isSidechain"):
+                continue
+            content = (d.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "text" and (c.get("text") or "").strip():
+                    self.last[sid] = core.first_line(c["text"], 200)
+                elif c.get("type") == "tool_use":
+                    self.last[sid] = f"→ {c.get('name') or 'tool'}"
+        return self.last.get(sid, "")
 
 
-def board(rows):
-    if not rows:
-        print(f"\n  {C['dim']}no agent sessions{C['off']}\n")
-        return
-    blocking = sum(1 for r in rows if r["blocking"])
-    head = f"{blocking} need you" if blocking else "nothing waiting"
-    print(f"\n  {C['bold']}{head}{C['off']}"
-          f"{C['dim']}   {len(rows)} session{'s' if len(rows) != 1 else ''}{C['off']}\n")
+def dash(rows, ctx, tails):
+    s = summary(rows, ctx)
+    cols = shutil.get_terminal_size((140, 40)).columns
+    head = f"{s['needs_you']} need you" if s["needs_you"] else "nothing waiting"
+    print(f"\n  {C['bold']}{head}{C['off']}{C['dim']}   {s['working']} working{C['off']}\n")
+    live = [r for r in rows if r["state"] not in ("idle", "parked")]
+    nw = min(max((len(r["name"]) for r in live), default=8), 28)
+    tw = max(20, cols - (4 + 2 + nw + 2 + 5 + 2))
+    for r in live:
+        rec = core.load_record(ctx, r["sid"]) or {}
+        said = tails.update(r["sid"], rec.get("transcript"))
+        text = text_of(r) if r["state"] != "working" else said
+        text = text or said
+        mark, colour, _ = look(r)
+        num = f"{r['slot']:>2}" if r["slot"] else "  "
+        age = ago(r["waited"]) if r["state"] == "needs_you" else ""
+        if len(text) > tw:
+            text = text[: tw - 1] + "…"
+        print(f"  {C['bold']}{num}{C['off']} {C[colour]}{mark}{C['off']} "
+              f"{r['name'][:nw]:<{nw}}  {C['dim']}{age:>5}{C['off']}  {text}")
+    quiet = len(rows) - len(live)
+    if quiet:
+        print(f"\n  {C['dim']}{quiet} idle or parked; `whichagent` lists them{C['off']}")
+    print()
 
-    width = max((len(r["project"]) for r in rows), default=10)
-    for i, r in enumerate(rows, 1):
-        text, colour = LABEL.get(r["reason"] if r["state"] == "waiting" else "",
-                                 ("working", "green"))
-        mark = "●" if r["blocking"] else ("○" if r["state"] == "waiting" else "▸")
-        age = ago(r["since"]) if r["state"] == "waiting" else ""
-        print(f"  {C['dim']}{i:>2}{C['off']} {C[colour]}{mark}{C['off']} "
-              f"{r['project']:<{width}}  {C[colour]}{text:<16}{C['off']}"
-              f"{C['dim']}{age:>5}{C['off']}")
-    print(f"\n  {C['dim']}whichagent focus <n> to jump{C['off']}\n")
+
+def live_loop(draw, ctx):
+    """Redraw on change, not on a timer.
+
+    kqueue (stdlib on macOS) watches Claude's session directory, whichagent's
+    state directory, and the transcripts of running sessions. A redraw also
+    happens every 30 s so ages tick over; nothing else wakes the loop."""
+    kq = select.kqueue()
+    watched = {}
+
+    def watch(path):
+        if path in watched or not path:
+            return
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_EVTONLY", 0))
+        except OSError:
+            return
+        watched[path] = fd
+        kq.control([select.kevent(fd, select.KQ_FILTER_VNODE,
+                                  select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                  select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND |
+                                  select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)], 0)
+
+    sys.stdout.write("\033[?25l")
+    try:
+        while True:
+            rows = core.snapshot(ctx)
+            watch(ctx.claude_dir)
+            watch(ctx.state_dir)
+            for r in rows:
+                rec = core.load_record(ctx, r["sid"]) or {}
+                if r["state"] == "working":
+                    watch(rec.get("transcript"))
+            sys.stdout.write("\033[H\033[2J")
+            draw(rows)
+            sys.stdout.flush()
+            events = kq.control(None, 16, 30)
+            for e in events:
+                if e.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME):
+                    for p, fd in list(watched.items()):
+                        if fd == e.ident:
+                            os.close(fd)
+                            del watched[p]
+            time.sleep(0.15)     # let a burst of writes land before redrawing
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
 
 
-def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "ls"
+# --------------------------------------------------------------------- hook
 
-    if cmd == "count":
-        # Printed into a menu bar many times a minute, so it does the least
-        # work that answers the question and nothing else.
-        print(sum(1 for r in collect() if r["blocking"]))
+def hook(ctx):
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
         return 0
+    if not isinstance(payload, dict):
+        return 0
+    import whichagent_io as io
+    actions = core.handle_hook(ctx, payload, os.environ)
+    io.run_actions(actions, ctx.conf)
+    return 0
 
-    rows = collect()
+
+# ------------------------------------------------------------------- doctor
+
+def doctor(ctx):
+    import whichagent_io as io
+    ok = True
+
+    def line(good, what, hint=""):
+        nonlocal ok
+        ok = ok and good
+        mark = f"{C['green']}✓{C['off']}" if good else f"{C['red']}✗{C['off']}"
+        print(f"  {mark} {what}" + (f"\n      {C['dim']}{hint}{C['off']}" if hint and not good else ""))
+
+    print()
+    settings = os.path.expanduser("~/.claude/settings.json")
+    try:
+        with open(settings) as f:
+            hooks = json.load(f).get("hooks", {})
+    except (OSError, ValueError):
+        hooks = {}
+    want = ["SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "Notification",
+            "PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionEnd"]
+    wired = [e for e in want if "whichagent" in json.dumps(hooks.get(e, []))]
+    line(len(wired) == len(want), f"hooks wired: {len(wired)}/{len(want)}",
+         f"missing {sorted(set(want) - set(wired))}: run ./install.sh")
+    sync = [e for e in wired if '"async": false' in json.dumps(hooks.get(e, []))]
+    line(not sync, "every whichagent hook runs in the background (async)")
+
+    rows = core.snapshot(ctx)
+    line(os.path.isdir(ctx.claude_dir), f"Claude session list readable: {len(rows)} running")
+    line(io._pid_alive(io.HUD_PID) or True, "banner daemon " + ("running" if io._pid_alive(io.HUD_PID) else "starts on the first banner"))
+    import subprocess
+    bar = subprocess.run(["pgrep", "-x", "agentbar"], capture_output=True).returncode == 0
+    line(bar, "menu bar item running", "launchctl kickstart gui/$(id -u)/dev.whichagent.agentbar")
+    wins = core.vscode_windows(ctx)
+    vs = [r for r in rows if core.host_of(r.get("where")) == "vscode"]
+    line(bool(wins) or not vs, f"VS Code windows reporting their terminals: {len(wins)}",
+         "install integrations/vscode (see README), then reload VS Code windows")
+    owned = {t for w in wins for t in (w.get("ttys") or {})}
+    lost = [r for r in vs if ctx.tty_of(r["pid"]) not in owned]
+    line(not lost, f"VS Code sessions with a known window: {len(vs) - len(lost)}/{len(vs)}",
+         "sessions in windows opened before the extension loaded: reload those windows")
+    print()
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------- main
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "ls"
+    ctx = core.Context.from_environ()
+
+    if cmd == "hook":
+        return hook(ctx)
 
     if cmd == "json":
-        print(json.dumps(rows, indent=2))
+        rows = core.snapshot(ctx)
+        print(json.dumps({"summary": summary(rows, ctx), "sessions": rows}))
         return 0
 
     if cmd == "focus":
-        try:
-            n = int(sys.argv[2])
-            row = rows[n - 1]
-        except (IndexError, ValueError):
-            print("usage: whichagent focus <row number>", file=sys.stderr)
+        import whichagent_io as io
+        args = argv[2:]
+        if not args or args[0] == "--latest":
+            t = core.resolve(ctx, latest=True)
+        elif args[0] == "--sid" and len(args) > 1:
+            t = core.resolve(ctx, sid=args[1])
+        elif args[0].isdigit():
+            t = core.resolve(ctx, slot=int(args[0]))
+        else:
+            t = core.resolve(ctx, sid=args[0])
+        ok, msg = io.focus(t, ctx)
+        if sys.stdout.isatty():
+            print(msg)
+        return 0 if ok else 1
+
+    if cmd == "resume":
+        import whichagent_io as io
+        if len(argv) < 3:
+            print("usage: whichagent resume <session-id>", file=sys.stderr)
             return 2
-        return subprocess.call(["bash", FOCUS, "focus", row["sid"]],
-                               stdout=subprocess.DEVNULL)
+        sid = argv[2]
+        rec = core.load_record(ctx, sid) or {}
+        ok, msg = io.resume(ctx, sid, rec.get("cwd", ""), core.host_of(rec.get("where")))
+        if sys.stdout.isatty():
+            print(msg)
+        return 0 if ok else 1
+
+    if cmd == "dismiss-all":
+        import whichagent_io as io
+        io.hud_send({"op": "dismiss_all"}, start=False)
+        return 0
 
     if cmd == "watch":
-        # Repaints in place rather than scrolling, so it can be left open in a
-        # split without turning into a log. The sweep runs each pass, so a
-        # session that dies disappears rather than lingering.
-        try:
-            sys.stdout.write("\033[?25l")          # hide cursor
-            while True:
-                sys.stdout.write("\033[H\033[2J")  # home, clear
-                board(collect())
-                sys.stdout.flush()
-                time.sleep(3)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            sys.stdout.write("\033[?25h")          # restore cursor
-            sys.stdout.flush()
+        live_loop(lambda rows: board(rows, ctx), ctx)
         return 0
 
     if cmd == "dash":
-        once = "--once" in sys.argv
-        if once:
-            dash()
+        tails = Tails()
+        if "--once" in argv:
+            dash(core.snapshot(ctx), ctx, tails)
             return 0
-        try:
-            sys.stdout.write("\033[?25l")
-            while True:
-                sys.stdout.write("\033[H\033[2J")
-                dash()
-                sys.stdout.flush()
-                time.sleep(3)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            sys.stdout.write("\033[?25h")
-            sys.stdout.flush()
+        live_loop(lambda rows: dash(rows, ctx, tails), ctx)
         return 0
 
+    if cmd == "doctor":
+        return doctor(ctx)
+
     if cmd in ("ls", "board"):
-        board(rows)
+        board(core.snapshot(ctx), ctx)
         return 0
 
     print(__doc__.strip())
@@ -346,4 +398,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))
