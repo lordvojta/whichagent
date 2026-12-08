@@ -1,9 +1,9 @@
 {
   "name": "claude-terminal-focus",
   "displayName": "Claude Terminal Focus",
-  "description": "Focus the exact VS Code integrated terminal a Claude Code session is running in, from an external vscode:// link.",
+  "description": "whichagent's VS Code side: tells whichagent which window owns each integrated terminal, so a jump lands on the exact terminal of a Claude Code session, in the right window.",
   "publisher": "local",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "engines": {
     "vscode": "^1.80.0"
   },
@@ -19,10 +19,6 @@
       {
         "command": "claudeTerminalFocus.list",
         "title": "Claude Focus: List Terminals and TTYs"
-      },
-      {
-        "command": "claudeTerminalFocus.focusSession",
-        "title": "Claude Focus: Focus a Session's Terminal"
       }
     ]
   },

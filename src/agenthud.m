@@ -1,9 +1,24 @@
 // agenthud: on-screen banners for coding-agent events, needing no notification
 // permission.
 //
-//   agenthud <title> <subtitle> <body> <image|""> <click-cmd|""> [seconds]
 //   agenthud --daemon     own every banner and lay them out (started on demand)
 //   agenthud --stop       fade everything out and exit the daemon
+//   agenthud <title> <subtitle> <body> <image|""> <click-cmd|""> [seconds] ...
+//                         legacy client, kept for the Codex/opencode/Warp hooks
+//
+// Messages arrive on ~/.claude/cache/whichagent/hud.fifo, one JSON object per
+// line:
+//
+//   {"op":"show", "sid":..., "slot":2, "title":..., "subtitle":..., "body":...,
+//    "event":"done|plan|input|ended", "icon":path, "seed":repo, "ring":"#hex",
+//    "secs":-1|6, "click":[argv...], "test":false}
+//   {"op":"dismiss", "sid":...}      that session was answered: take it down
+//   {"op":"dismiss_all"}
+//   {"op":"quit"}
+//
+// A banner belongs to a session. A second "show" for the same session replaces
+// its banner in place rather than stacking another, and "dismiss" takes it down
+// the moment the session is answered anywhere.
 //
 // Why a daemon. Each banner used to be its own process that guessed its slot by
 // counting the other agenthud processes running. Four processes each guessing
@@ -21,7 +36,8 @@
 //
 // The panel is deliberately non-activating so it never steals focus mid-typing,
 // which also means it can never receive key events. The global shortcuts live in
-// Hammerspoon (~/.hammerspoon/agenthud.lua) and reach us via SIGTERM.
+// the menu bar item (agentbar), which is always running; ⌘⌃⌫ reaches us as a
+// dismiss_all message or SIGUSR1.
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
@@ -32,27 +48,67 @@
 #include <errno.h>
 #include <sys/file.h>
 
-static const NSInteger kMaxVisible = 5;     // past this, the oldest is retired
+static const NSInteger kMaxVisible = 5;     // past this, banners wait off screen
 static const CGFloat   kMargin     = 16;
 static const CGFloat   kStackGap   = 8;
 
-static BOOL EnvB(const char *name, BOOL fallback) {
+// Settings come from ~/.claude/agent-sound.conf, read fresh for every banner.
+//
+// They used to come from this process's environment, which is whatever the
+// first hook to start the daemon happened to export: the conf file was sourced
+// by the shell but never exported, so AGENT_HUD_WIDTH and friends silently did
+// nothing. An environment variable still wins when one is actually set.
+static NSDictionary<NSString *, NSString *> *ReadConf(void) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@".claude/agent-sound.conf"];
+    const char *alt = getenv("AGENT_SOUND_CONF");
+    if (alt && *alt) path = @(alt);
+    NSString *body = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *raw in [body componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!line.length || [line hasPrefix:@"#"]) continue;
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [[line substringToIndex:eq.location]
+                          stringByReplacingOccurrencesOfString:@"export " withString:@""];
+        NSString *v = [line substringFromIndex:eq.location + 1];
+        NSRange hash = [v rangeOfString:@" #"];
+        if (hash.location != NSNotFound) v = [v substringToIndex:hash.location];
+        v = [v stringByTrimmingCharactersInSet:
+                 [NSCharacterSet characterSetWithCharactersInString:@" \t\"'"]];
+        out[[k stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]] = v;
+    }
+    return out;
+}
+
+static NSDictionary<NSString *, NSString *> *gConf = nil;
+
+static NSString *Setting(const char *name) {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
-    return strcmp(v, "0") != 0;
+    if (v && *v) return @(v);
+    return gConf[@(name)];
+}
+
+static BOOL EnvB(const char *name, BOOL fallback) {
+    NSString *v = Setting(name);
+    if (!v.length) return fallback;
+    return ![v isEqualToString:@"0"];
 }
 
 static CGFloat EnvF(const char *name, CGFloat fallback) {
-    const char *v = getenv(name);
-    if (!v || !*v) return fallback;
-    double d = atof(v);
+    NSString *v = Setting(name);
+    if (!v.length) return fallback;
+    double d = v.doubleValue;
     return d > 0 ? (CGFloat)d : fallback;
 }
 
+// One fixed directory shared with the hooks and the menu bar. It used to be
+// under TMPDIR, which differs between a hook and a launchd login item, so the
+// menu bar and the banners could not find each other.
 static NSString *StatePath(NSString *leaf) {
-    const char *t = getenv("TMPDIR");
-    NSString *dir = [NSString stringWithFormat:@"%s/agent-sound", t && *t ? t : "/tmp"];
-    dir = [dir stringByReplacingOccurrencesOfString:@"//" withString:@"/"];
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@".claude/cache/whichagent"];
+    const char *alt = getenv("WHICHAGENT_RUN_DIR");
+    if (alt && *alt) dir = @(alt);
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES attributes:nil error:nil];
     return [dir stringByAppendingPathComponent:leaf];
@@ -63,12 +119,13 @@ static NSString *StatePath(NSString *leaf) {
 // ---------------------------------------------------------------- manager
 
 @interface HudManager : NSObject
-@property (nonatomic, strong) NSMutableArray<HudItem *> *items;
+@property (nonatomic, strong) NSMutableArray<HudItem *> *items;    // on screen, oldest first
+@property (nonatomic, strong) NSMutableArray<HudItem *> *waiting;  // over the cap, oldest first
 - (void)add:(HudItem *)item;
 - (void)remove:(HudItem *)item;
 - (void)relayoutAnimated:(BOOL)animated;
 - (void)dismissAll;
-- (void)focusIndex:(NSInteger)n;
+- (void)dismissSession:(NSString *)sid;
 - (void)renumber;
 - (void)animate:(NSWindow *)win to:(NSRect)target duration:(NSTimeInterval)d;
 - (NSArray<NSValue *> *)targetFrames;
@@ -94,7 +151,12 @@ static HudManager *gMgr = nil;
 
 @interface HudItem : NSObject
 @property (nonatomic, strong) NSPanel *win;
-@property (nonatomic, copy)   NSString *click;
+@property (nonatomic, copy)   NSString *click;          // legacy: a shell command line
+@property (nonatomic, copy)   NSArray<NSString *> *clickArgv;  // exact argv, no shell
+@property (nonatomic, copy)   NSString *sid;
+@property (nonatomic)         NSInteger slot;           // the session's number, 0 = none
+@property (nonatomic)         BOOL sticky;
+@property (nonatomic)         double seconds;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic)         BOOL closing;
 // Carried but not rendered yet. Provider is ~100% Claude Code on this machine,
@@ -111,10 +173,12 @@ static HudManager *gMgr = nil;
                         event:(NSString *)event
                      provider:(NSString *)provider
                      ringSeed:(NSString *)ringSeed
-                 ringOverride:(NSColor *)ringOverride;
+                 ringOverride:(NSColor *)ringOverride
+                         slot:(NSInteger)slot;
 - (void)dismiss;
 - (void)activateClick;
 - (void)setIndex:(NSInteger)n visible:(BOOL)visible;
+- (void)startTimer;
 @end
 
 @implementation HudView
@@ -144,6 +208,9 @@ static NSImage *EventSymbol(NSString *event, NSColor **tint) {
     if ([event isEqualToString:@"plan"]) {
         primary = @"list.bullet.clipboard.fill"; fallback = @"doc.text.fill";
         *tint = [NSColor systemBlueColor];
+    } else if ([event isEqualToString:@"ended"]) {
+        primary = @"arrow.counterclockwise.circle.fill"; fallback = @"xmark.circle.fill";
+        *tint = [NSColor systemGrayColor];
     } else if ([event isEqualToString:@"input"]) {
         primary = @"questionmark.circle.fill"; fallback = @"exclamationmark.circle.fill";
         *tint = [NSColor systemOrangeColor];
@@ -234,9 +301,13 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
                         event:(NSString *)event
                      provider:(NSString *)provider
                      ringSeed:(NSString *)ringSeed
-                 ringOverride:(NSColor *)ringOverride {
+                 ringOverride:(NSColor *)ringOverride
+                         slot:(NSInteger)slot {
     if (!(self = [super init])) return nil;
     self.click = click;
+    self.slot = slot;
+    self.seconds = secs;
+    self.sticky = secs <= 0;
     self.provider = provider.length ? provider : @"claude";
 
     // The keybind hint is a fourth text row and needs about 78pt, so the
@@ -380,9 +451,13 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
     CGFloat h3 = ceil(f3 * 1.42), h4 = ceil(f4 * 1.42);
     CGFloat gap = 2 * s, vmargin = 5 * s;
 
-    const char *ht = getenv("AGENT_HUD_HINT_TEXT");
-    NSString *hintText = (ht && *ht) ? @(ht)
-        : @"⌘⌃↩ open  ·  ⌘⌃⌫ dismiss";
+    // The hint names the key that reaches THIS banner: its session's number
+    // when it has one, so the hotkey is learned from the banner itself.
+    NSString *custom = Setting("AGENT_HUD_HINT_TEXT");
+    NSString *hintText = custom.length ? custom
+        : (self.slot > 0 && self.slot <= 9
+              ? [NSString stringWithFormat:@"⌘⌃%ld jump  ·  ⌘⌃⌫ dismiss all", (long)self.slot]
+              : @"click to open  ·  ⌘⌃⌫ dismiss all");
 
     // Rows are dropped in priority order when they will not fit, never clipped.
     // The repo path outranks the keybind hint: the path is information available
@@ -426,27 +501,39 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
 
     win.contentView = bg;
     win.alphaValue = 0;
-
-    if (secs > 0) {
-        self.timer = [NSTimer scheduledTimerWithTimeInterval:secs repeats:NO
-            block:^(NSTimer *t) { (void)t; [self dismiss]; }];
-    }
     return self;
 }
 
+// Started when the banner actually reaches the screen, not when it is made: a
+// banner that waited off screen behind five others still gets its full time.
+- (void)startTimer {
+    if (self.timer || self.seconds <= 0) return;
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:self.seconds repeats:NO
+        block:^(NSTimer *t) { (void)t; [self dismiss]; }];
+}
+
 - (void)activateClick {
-    if (self.click.length) {
-        NSTask *t = [[NSTask alloc] init];
-        t.launchPath = @"/bin/bash";
-        t.arguments = @[@"-lc", self.click];
-        @try { [t launch]; } @catch (__unused NSException *ex) {}
+    NSTask *t = nil;
+    if (self.clickArgv.count) {
+        // An exact argv: absolute interpreter, absolute script. No login
+        // shell, so no PATH or profile can change where the click goes.
+        t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:self.clickArgv.firstObject];
+        t.arguments = [self.clickArgv subarrayWithRange:NSMakeRange(1, self.clickArgv.count - 1)];
+    } else if (self.click.length) {
+        t = [[NSTask alloc] init];           // legacy hooks pass a command line
+        t.executableURL = [NSURL fileURLWithPath:@"/bin/bash"];
+        t.arguments = @[@"-c", self.click];
+    }
+    if (t) {
+        t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        t.standardError = [NSFileHandle fileHandleWithNullDevice];
+        [t launchAndReturnError:nil];
     }
     [self dismiss];
 }
 
 - (void)setIndex:(NSInteger)n visible:(BOOL)visible {
-    // Hidden at a count of one: an index on a lone banner is noise, and the
-    // common case should stay clean.
     self.indexLabel.stringValue = [NSString stringWithFormat:@"%ld", (long)n];
     self.indexLabel.hidden = !visible;
 }
@@ -465,21 +552,61 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
 @implementation HudManager
 
 - (instancetype)init {
-    if ((self = [super init])) _items = [NSMutableArray array];
+    if ((self = [super init])) {
+        _items = [NSMutableArray array];
+        _waiting = [NSMutableArray array];
+    }
     return self;
 }
 
+- (HudItem *)itemForSession:(NSString *)sid {
+    if (!sid.length) return nil;
+    for (HudItem *it in self.items)   if ([it.sid isEqualToString:sid]) return it;
+    for (HudItem *it in self.waiting) if ([it.sid isEqualToString:sid]) return it;
+    return nil;
+}
+
 - (void)add:(HudItem *)item {
-    // Beyond the visible limit the oldest is retired rather than stacked on top
-    // of. With a bottom anchor the oldest sits at the TOP of the stack, so the
-    // one that disappears is the one furthest from where the eye is looking.
-    while (self.items.count >= kMaxVisible) {
-        HudItem *oldest = self.items.firstObject;
-        if (!oldest) break;
-        [oldest dismiss];
-        if (self.items.firstObject == oldest) [self.items removeObjectAtIndex:0];
+    // One banner per session. A newer event for a session that already has one
+    // replaces it where it stands instead of stacking a second, stale copy.
+    HudItem *old = [self itemForSession:item.sid];
+    if (old) {
+        NSUInteger at = [self.items indexOfObject:old];
+        if (at != NSNotFound) {
+            [old.timer invalidate];
+            old.closing = YES;
+            [old.win orderOut:nil];
+            self.items[at] = item;
+            [self renumber];
+            NSArray<NSValue *> *targets = [self targetFrames];
+            if (targets.count == self.items.count) [item.win setFrame:targets[at].rectValue display:NO];
+            item.win.alphaValue = 1.0;
+            [item.win orderFrontRegardless];
+            [item startTimer];
+            return;
+        }
+        [self.waiting removeObject:old];
     }
+
+    // Past the visible limit a banner waits off screen and comes up as soon as
+    // one leaves. It is never thrown away: the old behaviour retired the oldest
+    // banner even when it was a question nobody had answered yet.
+    if (self.items.count >= kMaxVisible) {
+        HudItem *transient = nil;
+        for (HudItem *it in self.items) if (!it.sticky) { transient = it; break; }
+        if (transient) {
+            [transient dismiss];
+        } else {
+            [self.waiting addObject:item];
+            return;
+        }
+    }
+    [self show:item];
+}
+
+- (void)show:(HudItem *)item {
     [self.items addObject:item];
+    [item startTimer];
 
     [self renumber];
     NSArray<NSValue *> *targets = [self targetFrames];
@@ -507,6 +634,13 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
         item.win.animator.alphaValue = 1.0;
         [item.win.animator setFrame:final display:YES];
     } completionHandler:nil];
+}
+
+- (void)dismissSession:(NSString *)sid {
+    HudItem *it = [self itemForSession:sid];
+    if (!it) return;
+    if ([self.waiting containsObject:it]) { [self.waiting removeObject:it]; return; }
+    [it dismiss];
 }
 
 - (void)animate:(NSWindow *)win to:(NSRect)target duration:(NSTimeInterval)d {
@@ -555,6 +689,7 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
 }
 
 - (void)remove:(HudItem *)item {
+    if ([self.waiting containsObject:item]) { [self.waiting removeObject:item]; return; }
     if (![self.items containsObject:item]) return;
     [self.items removeObject:item];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
@@ -567,6 +702,11 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
     // Survivors close the gap. Animated deliberately: these sit in peripheral
     // vision and windows teleporting reads as a glitch.
     [self relayoutAnimated:YES];
+    if (self.waiting.count && self.items.count < kMaxVisible) {
+        HudItem *next = self.waiting.firstObject;
+        [self.waiting removeObjectAtIndex:0];
+        [self show:next];
+    }
 }
 
 - (void)relayoutAnimated:(BOOL)animated {
@@ -582,48 +722,77 @@ static NSTextField *Label(NSString *s, CGFloat size, NSColor *c, BOOL bold) {
     }
 }
 
-// Focus the Nth banner counting from the BOTTOM, which under this anchor is
-// the newest. n=1 with no argument is what the plain hotkey means.
-//
-// This lives in the daemon because the daemon is the only component that knows
-// what is actually on screen. The previous hotkey asked agent-focus.sh, which
-// reads .last, and .last records the last session to fire ANY hook: a warm
-// SessionStart or an event with notifications suppressed both move it without
-// ever showing a banner. Verified: firing `warm` moves .last and shows nothing.
-// So the old hotkey could send you to a session with no banner while three real
-// ones sat on screen.
-- (void)focusIndex:(NSInteger)n {
-    if (self.items.count == 0) {
-        // Nothing on screen: fall back to the registry, which is what the
-        // hotkey used to do unconditionally. Still the right answer here.
-        NSTask *t = [[NSTask alloc] init];
-        t.launchPath = @"/bin/bash";
-        t.arguments = @[[NSHomeDirectory() stringByAppendingPathComponent:
-                            @".claude/hooks/agent-focus.sh"], @"focus"];
-        @try { [t launch]; } @catch (__unused NSException *ex) {}
-        return;
-    }
-    if (n < 1) n = 1;
-    if (n > (NSInteger)self.items.count) return;
-    [self.items[self.items.count - n] activateClick];
-}
-
-// Numerals count from the bottom, matching the hotkeys and the reading order of
-// a bottom anchored stack.
+// The numeral on a banner is its SESSION's number: the same number the menu
+// bar, the board and ⌘⌃n use, kept for as long as the session waits. A legacy
+// banner with no session number shows none.
 - (void)renumber {
-    BOOL show = EnvB("AGENT_HUD_INDEX", YES) && self.items.count > 1;
-    NSUInteger total = self.items.count;
-    for (NSUInteger i = 0; i < total; i++) {
-        [self.items[i] setIndex:(NSInteger)(total - i) visible:show];
+    BOOL show = EnvB("AGENT_HUD_INDEX", YES);
+    for (HudItem *it in self.items) {
+        [it setIndex:it.slot visible:(show && it.slot > 0)];
     }
 }
 
 - (void)dismissAll {
+    [self.waiting removeAllObjects];
     for (HudItem *it in [self.items copy]) [it dismiss];
 }
 @end
 
 // ------------------------------------------------------------------ daemon
+
+static NSString *Str(id v) {
+    return [v isKindOfClass:NSString.class] ? v : @"";
+}
+
+// Test banners are marked here, at the only point that draws, rather than by
+// convention at each call site. Convention is exactly what failed once: demo
+// banners carrying real project icons and names were taken for a real project
+// notifying when nothing was running. A rule you have to remember is not a rule.
+static void MarkTest(NSString **title, NSString **img) {
+    NSString *asset = [NSHomeDirectory() stringByAppendingPathComponent:
+                          @".claude/sounds/assets/test-icon.png"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:asset]) *img = asset;
+    *title = [@"TEST  " stringByAppendingString:*title];
+}
+
+static void Show(NSDictionary *m) {
+    gConf = ReadConf();
+    NSString *title = Str(m[@"title"]);
+    NSString *img = Str(m[@"icon"]);
+    if ([m[@"test"] boolValue]) MarkTest(&title, &img);
+    double secs = [m[@"secs"] respondsToSelector:@selector(doubleValue)] ? [m[@"secs"] doubleValue] : 6;
+    if (secs == 0) secs = 6;
+    NSString *ev = Str(m[@"event"]);
+    HudItem *item = [[HudItem alloc] initWithTitle:title subtitle:Str(m[@"subtitle"])
+                                              body:Str(m[@"body"]) image:img click:@""
+                                           seconds:secs event:(ev.length ? ev : @"done")
+                                          provider:@"claude" ringSeed:Str(m[@"seed"])
+                                      ringOverride:ParseHexColor(Str(m[@"ring"]))
+                                              slot:[m[@"slot"] respondsToSelector:@selector(integerValue)]
+                                                       ? [m[@"slot"] integerValue] : 0];
+    item.sid = Str(m[@"sid"]);
+    NSMutableArray *argv = [NSMutableArray array];
+    for (id a in ([m[@"click"] isKindOfClass:NSArray.class] ? m[@"click"] : @[])) {
+        if ([a isKindOfClass:NSString.class]) [argv addObject:a];
+    }
+    item.clickArgv = argv;
+    [gMgr add:item];
+}
+
+static void HandleJSON(NSString *line) {
+    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:NSDictionary.class]) return;
+    NSString *op = Str(j[@"op"]);
+    if ([op isEqualToString:@"show"])             Show(j);
+    else if ([op isEqualToString:@"dismiss"])     [gMgr dismissSession:Str(j[@"sid"])];
+    else if ([op isEqualToString:@"dismiss_all"]) [gMgr dismissAll];
+    else if ([op isEqualToString:@"quit"]) {
+        [gMgr dismissAll];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+    }
+}
 
 static NSString *Unescape(NSString *s) {
     return [[s stringByReplacingOccurrencesOfString:@"\\t" withString:@"\t"]
@@ -631,61 +800,28 @@ static NSString *Unescape(NSString *s) {
 }
 
 static void HandleLine(NSString *line) {
-    if ([line isEqualToString:@"quit"]) {
-        [gMgr dismissAll];
-        // Give the fade time to finish before tearing the process down.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
-        return;
-    }
-    if ([line hasPrefix:@"focus"]) {
-        NSArray<NSString *> *fp = [line componentsSeparatedByString:@"\t"];
-        [gMgr focusIndex:fp.count > 1 ? fp[1].integerValue : 1];
-        return;
-    }
+    if ([line hasPrefix:@"{"]) { HandleJSON(line); return; }
+    if ([line isEqualToString:@"quit"]) { HandleJSON(@"{\"op\":\"quit\"}"); return; }
+
+    // Legacy tab-separated form, still sent by the Codex, opencode and Warp
+    // hooks: title, subtitle, body, image, click command, seconds, event,
+    // provider, test flag, repo, ring colour.
     NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
     if (f.count < 1 || f[0].length == 0) return;
     NSString *(^at)(NSUInteger) = ^(NSUInteger i) {
         return i < f.count ? Unescape(f[i]) : @"";
     };
-    // A NEGATIVE timeout means persist until dismissed. An empty field still
-    // means "use the default", which is why 0 and negative are distinguished
-    // rather than both treated as falsy.
-    //
-    // A finish scrolling away after five seconds is correct. A permission
-    // prompt doing the same is the one thing you will miss and then not know
-    // you missed, because nothing is left to say it happened.
+    gConf = ReadConf();
     double secs = f.count > 5 ? f[5].doubleValue : 4.5;
     if (secs == 0) secs = 4.5;
-    NSString *ev = f.count > 6 ? Unescape(f[6]) : @"done";
-    if (ev.length == 0) ev = @"done";
-    NSString *pv = f.count > 7 ? Unescape(f[7]) : @"claude";
-    if (pv.length == 0) pv = @"claude";
-
-    // Test banners are marked here, at the only point that draws, rather than
-    // by convention at each call site. Convention is exactly what failed: both
-    // of us spent an evening firing demo banners carrying real project icons
-    // and real repo names, and he reasonably concluded a project was notifying
-    // him when nothing was running. A rule you have to remember is not a rule.
-    NSString *title = at(0);
-    NSString *img = at(3);
-    if (f.count > 8 && [Unescape(f[8]) isEqualToString:@"1"]) {
-        NSString *asset = [NSHomeDirectory() stringByAppendingPathComponent:
-                              @".claude/sounds/assets/test-icon.png"];
-        // Degrade to the real icon if the asset is missing, never to no icon.
-        if ([[NSFileManager defaultManager] fileExistsAtPath:asset]) img = asset;
-        // Title too: the icon alone does not survive if artwork is ever off.
-        title = [@"TEST  " stringByAppendingString:title];
-    }
-
-    // Repo path when the caller knows it, so two checkouts with the same
-    // basename still differ. Falls back to the title.
-    NSString *seed = f.count > 9 ? Unescape(f[9]) : @"";
-    NSColor *override = f.count > 10 ? ParseHexColor(Unescape(f[10])) : nil;
+    NSString *ev = at(6).length ? at(6) : @"done";
+    NSString *pv = at(7).length ? at(7) : @"claude";
+    NSString *title = at(0), *img = at(3);
+    if ([at(8) isEqualToString:@"1"]) MarkTest(&title, &img);
     HudItem *item = [[HudItem alloc] initWithTitle:title subtitle:at(1) body:at(2)
                                              image:img click:at(4) seconds:secs
-                                             event:ev provider:pv ringSeed:seed
-                                      ringOverride:override];
+                                             event:ev provider:pv ringSeed:at(9)
+                                      ringOverride:ParseHexColor(at(10)) slot:0];
     [gMgr add:item];
 }
 
@@ -813,27 +949,18 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
 
-        if (argc >= 2 && strcmp(argv[1], "--focus") == 0) {
-            // Exit non-zero when there is no daemon, so the hotkey can fall
-            // back to the registry lookup.
-            if (!DaemonAlive()) return 1;
-            FILE *f = fopen(StatePath(@"hud.fifo").UTF8String, "w");
-            if (!f) return 1;
-            if (argc >= 3) fprintf(f, "focus\t%s\n", argv[2]);
-            else           fputs("focus\n", f);
-            fclose(f);
-            return 0;
-        }
-
         if (argc >= 2 && strcmp(argv[1], "--stop") == 0) {
             FILE *f = fopen(StatePath(@"hud.fifo").UTF8String, "w");
             if (f) { fputs("quit\n", f); fclose(f); }
             return 0;   // "quit" fades the banners, then the daemon exits
         }
 
-        if (argc < 2) {
-            fprintf(stderr, "usage: agenthud <title> [subtitle] [body] [image] [click] [secs] [event] [provider] [repo]\n"
-                            "       agenthud --daemon | --stop\n");
+        // Any other flag is a caller from an older version (Hammerspoon's
+        // `agenthud --focus`, say). Refuse it rather than draw a banner titled
+        // "--focus".
+        if (argc < 2 || strncmp(argv[1], "--", 2) == 0) {
+            fprintf(stderr, "usage: agenthud --daemon | --stop | --windows\n"
+                            "       agenthud <title> [subtitle] [body] [image] [click] [secs] [event] [provider] [repo] [ring]\n");
             return 2;
         }
 

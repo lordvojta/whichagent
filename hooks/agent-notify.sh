@@ -137,9 +137,10 @@ if [ -x "$FOCUS" ]; then
   args+=(-execute "$FOCUSCMD")
 fi
 
-APPBUNDLE="$(find /opt/homebrew/Cellar/terminal-notifier -maxdepth 4 -name 'terminal-notifier.app' 2>/dev/null | head -1)"
-
 if [ "$DIAGNOSE" = 1 ]; then
+  # Only the diagnosis needs the bundle path; searching the Cellar used to run
+  # on every single banner.
+  APPBUNDLE="$(find /opt/homebrew/Cellar/terminal-notifier -maxdepth 4 -name 'terminal-notifier.app' 2>/dev/null | head -1)"
   echo "repo:     $ROOT"
   echo "title:    $TITLE"
   echo "subtitle: $SUBTITLE"
@@ -174,20 +175,13 @@ if [ "$DIAGNOSE" = 1 ]; then
   exit 0
 fi
 
-# Delivery ladder. Ordered by quality, not by likelihood: if the real thing is
-# ever permitted we want it, and otherwise we fall to something that always
-# works rather than to something that silently does not.
+# Delivery ladder.
 
-# 1. A real Notification Center banner. Carries the icon and the click action,
-#    persists in the notification list, and is what you actually want. Needs
-#    notification permission, which is off for this app on this machine.
-if [ -n "$TN" ]; then
-  "$TN" "${args[@]}" >/dev/null 2>&1 && exit 0
-fi
-
-# 2. Our own on-screen HUD. An app drawing its own window needs no notification
-#    permission at all, so this is the route that works here. Same icon, same
-#    click to focus, and it never steals keyboard focus.
+# 1. Our own on-screen banner. It needs no notification permission, carries the
+#    session's number and the click-to-focus, and never steals keyboard focus.
+#    It goes first: terminal-notifier exits 0 even when macOS silently drops
+#    its banner for lack of permission, so trying it first meant this one
+#    never ran.
 HUD="$DIR/../sounds/agenthud"
 if [ -x "$HUD" ]; then
   # Pin a repo's ring colour when the hash puts two projects too close.
@@ -208,6 +202,11 @@ if [ -x "$HUD" ]; then
   nohup "$HUD" "$TITLE" "$SUBTITLE" "$MESSAGE" "${ICON:-}" "${FOCUSCMD:-}" "$HUD_SECS" "$EVENT" "$PROVIDER" "$ROOT" "$RING" \
     >/dev/null 2>&1 &
   exit 0
+fi
+
+# 2. A Notification Center banner, only when the self-drawn one is not built.
+if [ -n "$TN" ]; then
+  "$TN" "${args[@]}" >/dev/null 2>&1 && exit 0
 fi
 
 # Speech does not care about notification consent, so it is attempted
