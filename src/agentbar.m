@@ -353,6 +353,20 @@ static NSString *Label(NSDictionary *r) {
         [menu addItem:holder];
     }
 
+    NSMutableArray *aside = [NSMutableArray array];
+    for (NSDictionary *r in self.rows)
+        if ([r[@"set_aside"] boolValue]) [aside addObject:r];
+    if (aside.count) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *tidy = [[NSMenuItem alloc]
+            initWithTitle:[NSString stringWithFormat:@"Close %lu session%@ left alone…",
+                           (unsigned long)aside.count, aside.count == 1 ? @"" : @"s"]
+                   action:@selector(tidy:) keyEquivalent:@""];
+        tidy.target = self;
+        tidy.representedObject = aside;
+        [menu addItem:tidy];
+    }
+
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit whichagent"
                                                   action:@selector(terminate:) keyEquivalent:@"q"];
@@ -376,6 +390,30 @@ static NSString *Label(NSDictionary *r) {
 - (void)jump:(NSMenuItem *)sender {
     NSString *sid = Str(sender.representedObject);
     if (sid.length) [self run:@[@"focus", @"--sid", sid]];
+}
+
+/** Housekeeping, only ever on an explicit click and a confirmation. The ids
+ *  confirmed are passed along, so nothing outside the list shown is closed. */
+- (void)tidy:(NSMenuItem *)sender {
+    NSArray *rows = sender.representedObject;
+    if (![rows isKindOfClass:NSArray.class] || !rows.count) return;
+    NSMutableArray *names = [NSMutableArray array], *ids = [NSMutableArray arrayWithObjects:@"tidy", @"--yes", nil];
+    for (NSDictionary *r in rows) {
+        NSString *name = Str(r[@"name"]), *proj = Str(r[@"project"]);
+        [names addObject:[NSString stringWithFormat:@"• %@%@", name,
+                          proj.length ? [NSString stringWithFormat:@"  (%@)", proj] : @""]];
+        if (Str(r[@"sid"]).length) [ids addObject:Str(r[@"sid"])];
+    }
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = [NSString stringWithFormat:@"Close %lu session%@ you have left alone?",
+                     (unsigned long)rows.count, rows.count == 1 ? @"" : @"s"];
+    a.informativeText = [NSString stringWithFormat:
+        @"%@\n\nEach can be reopened later with claude --resume, or from its banner.",
+        [names componentsJoinedByString:@"\n"]];
+    [a addButtonWithTitle:@"Close"];
+    [a addButtonWithTitle:@"Cancel"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] == NSAlertFirstButtonReturn) [self run:ids];
 }
 
 - (void)hotkey:(UInt32)hid {

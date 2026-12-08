@@ -100,6 +100,13 @@ keyboard layout:
 | `⌘⌃⌫` | dismiss every banner |
 | `⌘⌃W` | open the menu |
 
+**Housekeeping, when you ask for it.** Sessions you have left alone for longer
+than `AGENT_PARK_HOURS` (finished and parked, or idle and never used) are
+offered under *Close N sessions left alone…* in the menu, and by
+`whichagent tidy`. Nothing is closed without your confirmation, a session with a
+background shell (a dev server) is never offered, and every closed session can
+be reopened with `claude --resume`.
+
 If the session you jump to has ended, whichagent says so and offers to resume
 it in a new terminal in its own folder (`claude --resume`), instead of taking
 you to some other session.
@@ -112,6 +119,7 @@ whichagent watch           # the board, live
 whichagent dash            # what every session is doing
 whichagent focus 2         # same as ⌘⌃2
 whichagent resume <id>     # reopen an ended session
+whichagent tidy            # close sessions left alone, after asking
 whichagent doctor          # check the wiring
 ```
 

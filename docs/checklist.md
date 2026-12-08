@@ -47,4 +47,7 @@ Start with `~/.claude/hooks/whichagent doctor`: every line should be a tick.
 - [ ] ⌘⌃W opens the menu; each waiting session shows what it said or asked,
       and pressing its digit jumps to it.
 - [ ] ⌘⌃⌫ clears every banner.
+- [ ] With a session idle for longer than `AGENT_PARK_HOURS`, the menu offers
+      "Close 1 session left alone…". Cancel closes nothing; Close ends it, and
+      `whichagent resume <id>` brings it back.
 - [ ] `ps -o pcpu= -p $(pgrep -x agentbar)` reads 0.0 while nothing changes.

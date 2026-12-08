@@ -121,6 +121,12 @@ class World:
     def focus(self, **kw):
         return core.resolve(self.ctx(), **kw)
 
+    def tidy(self):
+        return core.tidy_candidates(self.ctx())
+
+    def mark_closed(self, rows):
+        core.mark_closed(self.ctx(), rows)
+
     def hook(self, payload, env=None):
         return core.handle_hook(self.ctx(), payload, env or {})
 

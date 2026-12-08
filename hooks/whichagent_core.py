@@ -679,6 +679,8 @@ def snapshot(ctx, locked=False):
             "wait_since": wait_since,
             "waited": (now - wait_since) if wait_since else 0,
             "asked_at": (rec or {}).get("asked_at"),
+            "last_activity": max((rec or {}).get("updated") or 0, cs.get("status_at") or 0),
+            "claude_status": cs.get("status", ""),
             "slot": None,
             "where": (rec or {}).get("where", {}),
         })
@@ -834,3 +836,41 @@ def resolve(ctx, sid=None, slot=None, latest=False):
                         or os.path.basename((rec or {}).get("cwd", "")) or sid[:8],
                 "host": host_of(where), "where": where}
     return {"kind": "none"}
+
+
+# ------------------------------------------------------------- housekeeping
+
+def tidy_candidates(ctx):
+    """Sessions set aside: a finish you parked, or a session idle for as long.
+    Never one that is working, has background work, or is waiting on you now."""
+    return [r for r in snapshot(ctx) if is_set_aside(ctx, r)]
+
+
+def is_set_aside(ctx, r):
+    # A background shell (a dev server, a watcher) dies with its session, so a
+    # session that still has one is never offered, however long it sat idle.
+    if r.get("claude_status") == "shell":
+        return False
+    now = ctx.now()
+    return r["state"] == "parked" or (
+        r["state"] == "idle" and now - (r["last_activity"] or now) > ctx.park_after)
+
+
+def mark_closed(ctx, rows):
+    """Record what resuming will need, before the processes are told to quit.
+    A session no hook has seen has no record yet, so one is written now."""
+    now = ctx.now()
+    with Lock(ctx):
+        for r in rows:
+            rec = load_record(ctx, r["sid"]) or new_record(r["sid"])
+            where = rec.get("where") or {}
+            if host_of(where) == "unknown" and r.get("pid"):
+                app = ctx.app_of(r["pid"])
+                bundle = {"vscode": "com.microsoft.VSCode", "terminal": "com.apple.Terminal",
+                          "iterm": "com.googlecode.iterm2"}.get(host_from_app(app))
+                if bundle:
+                    where = {**where, "bundle": bundle}
+            rec.update(turn="ended", ended_at=now, end_reason="tidy", slot=None,
+                       cwd=r.get("cwd") or rec.get("cwd", ""), name=r.get("name") or rec.get("name", ""),
+                       pid=r.get("pid"), where=where, updated=now)
+            save_record(ctx, rec)

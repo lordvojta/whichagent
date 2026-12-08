@@ -8,6 +8,7 @@
     whichagent focus --latest  jump to the session that asked most recently (⌘⌃↩)
     whichagent focus --sid ID  jump to one session by id
     whichagent resume ID       reopen an ended session in a new terminal
+    whichagent tidy [--yes] [ID...]  close sessions you have left alone (resumable)
     whichagent json            the board, machine readable (menu bar, scripts)
     whichagent hook            Claude Code hook entry point (reads the payload on stdin)
     whichagent doctor          check that every part is wired up
@@ -90,6 +91,7 @@ def summary(rows, ctx):
             "working": sum(1 for r in rows if r["state"] in ("working", "background")),
             "total": len(rows), "oldest": oldest,
             "oldest_since": min((r["wait_since"] for r in waiting if r["wait_since"]), default=None),
+            "set_aside": sum(1 for r in rows if r.get("set_aside")),
             "next_change": nxt}
 
 
@@ -296,6 +298,42 @@ def hook(ctx):
     return 0
 
 
+# --------------------------------------------------------------------- tidy
+
+def tidy(ctx, yes, only=None):
+    """Close sessions left alone. With ids, only those of them that still
+    qualify: the menu bar confirms a list, and nothing outside it is closed."""
+    import signal
+    rows = core.tidy_candidates(ctx)
+    if only:
+        rows = [r for r in rows if r["sid"] in only]
+    if not rows:
+        print("nothing set aside: every session is working, waiting on you, or recent")
+        return 0
+    print(f"\n  {len(rows)} session{'s' if len(rows) != 1 else ''} left alone "
+          f"for over {ctx.park_after / 3600:g} h:\n")
+    for r in rows:
+        print(f"    {r['name'][:40]:<40}  {C['dim']}{r['project'][:16]:<16}  "
+              f"{ago(ctx.now() - (r['last_activity'] or ctx.now())):>5} idle{C['off']}")
+    print(f"\n  Each can be reopened later with `whichagent resume <id>` or `claude --resume`.")
+    if not yes:
+        if not sys.stdin.isatty():
+            print("  not closing anything without --yes")
+            return 1
+        if input(f"  Close {'them' if len(rows) > 1 else 'it'}? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
+    core.mark_closed(ctx, rows)
+    closed = 0
+    for r in rows:
+        try:
+            os.kill(r["pid"], signal.SIGTERM)   # Claude saves as it goes; this is its normal exit
+            closed += 1
+        except OSError:
+            pass
+    print(f"  closed {closed}")
+    return 0
+
+
 # ------------------------------------------------------------------- doctor
 
 def doctor(ctx):
@@ -352,6 +390,8 @@ def main(argv):
 
     if cmd == "json":
         rows = core.snapshot(ctx)
+        for r in rows:
+            r["set_aside"] = core.is_set_aside(ctx, r)
         print(json.dumps({"summary": summary(rows, ctx), "sessions": rows}))
         return 0
 
@@ -382,6 +422,9 @@ def main(argv):
         if sys.stdout.isatty():
             print(msg)
         return 0 if ok else 1
+
+    if cmd == "tidy":
+        return tidy(ctx, "--yes" in argv, [a for a in argv[2:] if not a.startswith("-")])
 
     if cmd == "dismiss-all":
         import whichagent_io as io
