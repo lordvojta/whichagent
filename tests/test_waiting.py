@@ -131,5 +131,30 @@ class WaitingOnYou(unittest.TestCase):
         self.assertEqual(kinds(self.w.hook(notification(A, "idle_prompt"))), [])
 
 
+    def test_after_esc_claudes_idle_signal_does_not_alert(self):
+        # Esc fires no Stop. You are at the terminal; a minute later Claude
+        # reports the session idle, which is no news to you.
+        self.w.start(A)
+        self.w.hook(prompt(A))
+        self.w.advance(5)
+        self.w.claude_status(A, "idle")
+        self.w.advance(60)
+        self.assertEqual(kinds(self.w.hook(notification(A, "idle_prompt"))), [])
+        self.assertEqual(self.w.row(A)["state"], "idle")
+
+    def test_a_stop_that_lands_after_the_next_turn_began_does_not_alert(self):
+        # Hooks run in the background, so a turn's Stop can be processed after
+        # the UserPromptSubmit of the turn that followed it.
+        self.w.start(A)
+        self.w.hook(prompt(A))
+        self.w.advance(30)
+        stopped_at = self.w.t
+        self.w.advance(0.02)
+        self.w.hook(prompt(A, "<task-notification>agent done</task-notification>"))
+        self.w.advance(0.02)
+        self.assertEqual(kinds(self.w.hook(stop(A), at=stopped_at)), [])
+        self.assertEqual(self.w.row(A)["state"], "working")
+
+
 if __name__ == "__main__":
     unittest.main()

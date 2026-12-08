@@ -120,18 +120,29 @@ def read_conf(path):
     return out
 
 
-def live_pids_from_ps(pids):
-    """Which of these pids are still running. One ps call for all of them."""
-    pids = [int(p) for p in pids if p]
-    if not pids:
+_LSTART = re.compile(r"^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \d{4}$")
+
+
+def live_pids_from_ps(starts):
+    """Which of these processes are still running: {pid: start time or None}.
+
+    A pid alone is not enough. After a crash, Claude's file for the session
+    stays behind and its pid can be handed to any later process. Claude records
+    its start time as `ps -o lstart` prints it in UTC, so a pid counts only
+    while that start time still matches. One ps call for all of them.
+    """
+    if not isinstance(starts, dict):
+        starts = {p: None for p in starts}
+    starts = {int(p): s for p, s in starts.items() if p}
+    if not starts:
         return set()
     try:
-        out = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, pids))],
-                             capture_output=True, text=True, timeout=3).stdout
-        return {int(x) for x in out.split() if x.isdigit()}
+        out = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, starts))],
+                             capture_output=True, text=True, timeout=3,
+                             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).stdout
     except Exception:
         alive = set()
-        for p in pids:
+        for p in starts:
             try:
                 os.kill(p, 0)
                 alive.add(p)
@@ -140,6 +151,20 @@ def live_pids_from_ps(pids):
             except OSError:
                 pass
         return alive
+    norm = lambda v: " ".join(str(v or "").split())
+    running, seen = set(), {}
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if parts and parts[0].isdigit():
+            running.add(int(parts[0]))
+            seen[int(parts[0])] = norm(parts[1] if len(parts) > 1 else "")
+    known = {p for p in running if _LSTART.match(norm(starts.get(p)))}
+    same = {p for p in known if seen[p] == norm(starts[p])}
+    if known and not same:
+        # Not one start time matches: the format drifted, the processes did
+        # not all get replaced. Fall back to the pids.
+        return running
+    return (running - known) | same
 
 
 def tty_of_pid(pid):
@@ -258,7 +283,7 @@ def _claude_sessions(ctx):
     if names and not readable and ctx.claude_dir == f"{HOME}/.claude/sessions":
         found = claude_sessions_from_cli()
 
-    alive = ctx.live_pids([d["pid"] for d in found])
+    alive = ctx.live_pids({d["pid"]: d.get("procStart") for d in found})
     out = {}
     for d in found:
         if d["pid"] not in alive:
@@ -272,6 +297,7 @@ def _claude_sessions(ctx):
             "status_at": (d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000.0,
             "started": (d.get("startedAt") or 0) / 1000.0,
             "kind": d.get("kind") or "interactive",
+            "proc_start": d.get("procStart"),
         }
     return out, True
 
@@ -432,9 +458,12 @@ def _tasks(payload):
     return out
 
 
-def handle_hook(ctx, payload, env):
+def handle_hook(ctx, payload, env, at=None):
     """Record one hook event. Returns the actions to carry out: sounds,
-    banners to show and banners to take down."""
+    banners to show and banners to take down.
+
+    at: when Claude fired the event. Hooks run in the background and can be
+    processed out of order; `at` is how a late one is recognised."""
     sid = payload.get("session_id")
     if not sid or payload.get("agent_id"):
         # Subagents fire the main thread's events too. Counting them would make
@@ -442,6 +471,7 @@ def handle_hook(ctx, payload, env):
         return []
     event = payload.get("hook_event_name") or ""
     now = ctx.now()
+    at = now if at is None else at
     actions = []
     alert = None
 
@@ -458,6 +488,7 @@ def handle_hook(ctx, payload, env):
         entry = claude_entry(ctx, sid)
         if entry:
             rec["pid"] = entry["pid"]
+            rec["proc_start"] = entry.get("procStart")
             if entry.get("name"):
                 rec["name"] = entry["name"]
 
@@ -482,6 +513,12 @@ def handle_hook(ctx, payload, env):
             if is_human(payload.get("prompt")):
                 _answered(rec, now)
             actions.append({"op": "dismiss", "sid": sid})
+
+        elif event in ("Stop", "StopFailure") and rec["turn"] == "running" \
+                and (rec.get("event_at") or 0) > at:
+            # The next turn began before this Stop was processed (a task
+            # notification or a queued prompt started it at once).
+            return []
 
         elif event in ("Stop", "StopFailure"):
             rec["said"] = first_line(payload.get("last_assistant_message")) or rec.get("said", "")
@@ -514,7 +551,9 @@ def handle_hook(ctx, payload, env):
                 # Claude's own "a minute since the turn ended, nothing typed, no
                 # background agent running". It confirms a pause that was held
                 # back for a shell; after an alert already sent it is a repeat.
-                if rec["turn"] in ("background", "running"):
+                # After Esc (no Stop, turn still "running") you were at the
+                # terminal, so it is no news.
+                if rec["turn"] == "background":
                     rec.update(turn="stopped", reason="finished", detail="")
                     _start_wait(rec, now)
                     alert = "finished"
@@ -547,6 +586,7 @@ def handle_hook(ctx, payload, env):
             return []
 
         rec["updated"] = now
+        rec["event_at"] = max(rec.get("event_at") or 0, at)
         save_record(ctx, rec)
 
         if alert:
@@ -557,7 +597,9 @@ def handle_hook(ctx, payload, env):
 def _alert_actions(ctx, sid, reason):
     cue = CUE.get(reason, "done")
     out = [{"op": "sound", "cue": cue}]
-    rows = snapshot(ctx, locked=True)
+    settled = []
+    rows = snapshot(ctx, locked=True, settled=settled)
+    out += [{"op": "dismiss", "sid": s} for s in settled if s != sid]
     row = next((r for r in rows if r["sid"] == sid), None)
     if row is None:
         return out
@@ -626,18 +668,24 @@ def _derive(rec, cs, now, park_after):
     if turn == "waiting":
         return "needs_you", reason
     if turn == "stopped":
-        since = rec.get("wait_since") or rec_at
+        # From the latest finish, not the first unanswered one: a session that
+        # keeps finishing again by itself (loops, background results) is not
+        # "left alone".
+        since = rec.get("asked_at") or rec.get("wait_since") or rec_at
         if reason == "finished" and now - since > park_after:
             return "parked", reason
         return "needs_you", reason or "finished"
     return "idle", ""
 
 
-def snapshot(ctx, locked=False):
-    """Every running session, most urgent first."""
+def snapshot(ctx, locked=False, settled=None):
+    """Every running session, most urgent first.
+
+    settled: if a list, receives the ids of sessions found answered in the
+    terminal since the last look, whose banners should come down."""
     if not locked:
         with Lock(ctx):
-            return snapshot(ctx, locked=True)
+            return snapshot(ctx, locked=True, settled=settled)
 
     now = ctx.now()
     sessions, listed = _claude_sessions(ctx)
@@ -650,6 +698,19 @@ def snapshot(ctx, locked=False):
             if sid not in sessions and now - (rec.get("updated") or 0) > RECORD_TTL:
                 delete_record(ctx, sid)
                 del records[sid]
+
+    for sid, cs in sessions.items():
+        rec = records.get(sid)
+        if rec and rec.get("turn") == "waiting" and cs.get("status") in ("busy", "idle", "shell") \
+                and (cs.get("status_at") or 0) > (rec.get("updated") or 0):
+            # A permission granted inline, or Esc on a question, fires no hook.
+            # Claude leaving its waiting state is the answer. `updated` is
+            # left alone so Claude's newer status keeps describing the present.
+            rec.update(turn="running", reason="", detail="", wait_since=None,
+                       asked_at=None, slot=None, human_at=cs.get("status_at"))
+            save_record(ctx, rec)
+            if settled is not None:
+                settled.append(sid)
 
     rows = []
     for sid, cs in sessions.items():
@@ -681,6 +742,7 @@ def snapshot(ctx, locked=False):
             "asked_at": (rec or {}).get("asked_at"),
             "last_activity": max((rec or {}).get("updated") or 0, cs.get("status_at") or 0),
             "claude_status": cs.get("status", ""),
+            "proc_start": cs.get("proc_start"),
             "slot": None,
             "where": (rec or {}).get("where", {}),
         })
@@ -764,7 +826,7 @@ def vscode_windows(ctx):
             continue
         if isinstance(d, dict) and isinstance(d.get("pid"), int):
             out.append(d)
-    alive = ctx.live_pids([d["pid"] for d in out])
+    alive = ctx.live_pids({d["pid"]: None for d in out})
     return [d for d in out if d["pid"] in alive]
 
 
@@ -828,7 +890,7 @@ def resolve(ctx, sid=None, slot=None, latest=False):
         pid = (rec or {}).get("pid")
         # /clear and /resume end a session id inside the same process: the
         # terminal is still there, running its successor.
-        if pid and pid in ctx.live_pids([pid]):
+        if pid and pid in ctx.live_pids({pid: (rec or {}).get("proc_start")}):
             return _target(ctx, sid, pid, rec)
         where = (rec or {}).get("where") or {}
         return {"kind": "ended", "sid": sid, "cwd": (rec or {}).get("cwd", ""),
@@ -872,5 +934,6 @@ def mark_closed(ctx, rows):
                     where = {**where, "bundle": bundle}
             rec.update(turn="ended", ended_at=now, end_reason="tidy", slot=None,
                        cwd=r.get("cwd") or rec.get("cwd", ""), name=r.get("name") or rec.get("name", ""),
-                       pid=r.get("pid"), where=where, updated=now)
+                       pid=r.get("pid"), proc_start=r.get("proc_start") or rec.get("proc_start"),
+                       where=where, updated=now)
             save_record(ctx, rec)

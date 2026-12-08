@@ -14,12 +14,15 @@
     whichagent doctor          check that every part is wired up
 """
 
-import json
-import os
-import select
-import shutil
-import sys
 import time
+
+STARTED = time.time()   # before anything else, for hooks that cannot read their spawn time
+
+import json  # noqa: E402
+import os  # noqa: E402
+import select  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 for d in (HERE, os.path.join(HERE, "hooks")):
@@ -28,6 +31,17 @@ for d in (HERE, os.path.join(HERE, "hooks")):
         break
 
 import whichagent_core as core  # noqa: E402
+
+
+def snapshot(ctx):
+    """The board, taking down banners of sessions answered in the terminal
+    (an inline permission grant, Esc on a question): no hook reports those."""
+    settled = []
+    rows = core.snapshot(ctx, settled=settled)
+    if settled:
+        import whichagent_io as io
+        io.run_actions([{"op": "dismiss", "sid": sid} for sid in settled], ctx.conf)
+    return rows
 
 C = {
     "dim": "\033[2m", "bold": "\033[1m", "off": "\033[0m",
@@ -85,8 +99,8 @@ def summary(rows, ctx):
     oldest = max((r["waited"] for r in waiting), default=0)
     # When the next finish will cross into "parked": the only moment the badge
     # changes without any event, so the menu bar can wake exactly then.
-    nxt = min((r["wait_since"] + ctx.park_after for r in waiting
-               if r["reason"] == "finished" and r["wait_since"]), default=None)
+    nxt = min(((r["asked_at"] or r["wait_since"]) + ctx.park_after for r in waiting
+               if r["reason"] == "finished" and (r["asked_at"] or r["wait_since"])), default=None)
     return {"needs_you": len(waiting), "parked": len(parked),
             "working": sum(1 for r in rows if r["state"] in ("working", "background")),
             "total": len(rows), "oldest": oldest,
@@ -258,7 +272,7 @@ def live_loop(draw, ctx):
     sys.stdout.write("\033[?25l")
     try:
         while True:
-            rows = core.snapshot(ctx)
+            rows = snapshot(ctx)
             watch(ctx.claude_dir)
             watch(ctx.state_dir)
             for r in rows:
@@ -285,6 +299,37 @@ def live_loop(draw, ctx):
 
 # --------------------------------------------------------------------- hook
 
+def spawn_time():
+    """When Claude started this hook, to the microsecond.
+
+    Claude runs the hook command through a shell, so the shell's start is the
+    moment the event fired; this process's own start is used when the parent
+    is not a shell that has just started it. Hooks run in the background and
+    can be processed out of order, and this is how the core puts them back in
+    order. Falls back to the time this script started."""
+    try:
+        import ctypes
+        import struct
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def started(pid):
+            mib = (ctypes.c_int * 4)(1, 14, 1, pid)      # CTL_KERN, KERN_PROC, KERN_PROC_PID
+            buf = ctypes.create_string_buffer(1024)
+            size = ctypes.c_size_t(len(buf))
+            if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value < 16:
+                return None
+            sec, usec = struct.unpack_from("qi", buf, 0)    # kp_proc.p_starttime
+            return sec + usec / 1e6
+
+        own = started(os.getpid())
+        parent = started(os.getppid())
+        if own and parent and 0 <= own - parent < 1.0:
+            return parent
+        return own or STARTED
+    except Exception:
+        return STARTED
+
+
 def hook(ctx):
     try:
         payload = json.load(sys.stdin)
@@ -293,7 +338,7 @@ def hook(ctx):
     if not isinstance(payload, dict):
         return 0
     import whichagent_io as io
-    actions = core.handle_hook(ctx, payload, os.environ)
+    actions = core.handle_hook(ctx, payload, os.environ, at=spawn_time())
     io.run_actions(actions, ctx.conf)
     return 0
 
@@ -389,7 +434,7 @@ def main(argv):
         return hook(ctx)
 
     if cmd == "json":
-        rows = core.snapshot(ctx)
+        rows = snapshot(ctx)
         for r in rows:
             r["set_aside"] = core.is_set_aside(ctx, r)
         print(json.dumps({"summary": summary(rows, ctx), "sessions": rows}))
@@ -438,7 +483,7 @@ def main(argv):
     if cmd == "dash":
         tails = Tails()
         if "--once" in argv:
-            dash(core.snapshot(ctx), ctx, tails)
+            dash(snapshot(ctx), ctx, tails)
             return 0
         live_loop(lambda rows: dash(rows, ctx, tails), ctx)
         return 0
@@ -447,7 +492,7 @@ def main(argv):
         return doctor(ctx)
 
     if cmd in ("ls", "board"):
-        board(core.snapshot(ctx), ctx)
+        board(snapshot(ctx), ctx)
         return 0
 
     print(__doc__.strip())

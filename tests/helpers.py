@@ -31,6 +31,7 @@ class World:
         self.conf = {}
         self.ttys = {}
         self.apps = {}
+        self.starts = {}
         self._pid = 40000
 
     def close(self):
@@ -49,11 +50,23 @@ class World:
         self._pid += 1
         pid = self._pid
         self.alive.add(pid)
+        self.starts[pid] = f"started {pid}"
         self.ttys[pid] = f"/dev/ttys{pid % 1000:03d}"
         self._write_claude(pid, sid, cwd, name, name_source, status)
         return pid
 
+    def reuse(self, sid):
+        """After a crash, an unrelated process is handed the dead session's pid."""
+        for f in os.listdir(self.claude):
+            with open(os.path.join(self.claude, f)) as fh:
+                d = json.load(fh)
+            if d["sessionId"] == sid:
+                self.alive.add(d["pid"])
+                self.starts[d["pid"]] = "started later, by something else"
+                self.ttys[d["pid"]] = "/dev/ttys777"
+
     def vscode_window(self, ext_pid, folders, ttys, workspace=None):
+        self.starts[ext_pid] = None
         """What the VS Code extension publishes for one window."""
         os.makedirs(self.vscode, exist_ok=True)
         self.alive.add(ext_pid)
@@ -95,7 +108,7 @@ class World:
     def _write_claude(self, pid, sid, cwd, name, name_source, status):
         d = {
             "pid": pid, "sessionId": sid, "cwd": cwd,
-            "startedAt": int(self.t * 1000), "procStart": "fake",
+            "startedAt": int(self.t * 1000), "procStart": self.starts[pid],
             "kind": "interactive", "entrypoint": "cli",
             "name": name, "nameSource": name_source,
             "status": status,
@@ -112,7 +125,10 @@ class World:
             state_dir=self.state,
             vscode_dir=self.vscode,
             now=lambda: self.t,
-            live_pids=lambda pids: {p for p in pids if p in self.alive},
+            # {pid: start time or None}: alive, and the same process if the
+            # start time is known.
+            live_pids=lambda starts: {p for p, st in starts.items() if p in self.alive
+                                      and (st is None or self.starts.get(p) == st)},
             tty_of=lambda pid: self.ttys.get(pid) if pid in self.alive else None,
             app_of=lambda pid: self.apps.get(pid, ""),
             conf=dict(self.conf),
@@ -127,8 +143,9 @@ class World:
     def mark_closed(self, rows):
         core.mark_closed(self.ctx(), rows)
 
-    def hook(self, payload, env=None):
-        return core.handle_hook(self.ctx(), payload, env or {})
+    def hook(self, payload, env=None, at=None):
+        """at: when Claude fired the event, if the hook ran later than that."""
+        return core.handle_hook(self.ctx(), payload, env or {}, at=at)
 
     def board(self):
         return core.snapshot(self.ctx())

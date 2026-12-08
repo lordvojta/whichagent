@@ -113,6 +113,15 @@ class Focus(unittest.TestCase):
         t = self.w.focus(sid=A)
         self.assertEqual((t["kind"], t["window"]["pid"]), ("vscode", 9002))
 
+    def test_a_crashed_session_whose_pid_was_reused_is_reported_ended(self):
+        self.w.start(A)
+        self.w.hook(prompt(A))
+        self.w.hook(stop(A))
+        self.w.kill(A)
+        self.w.reuse(A)
+        self.assertIsNone(self.w.row(A))
+        self.assertEqual(self.w.focus(sid=A)["kind"], "ended")
+
     def test_an_empty_slot_resolves_to_nothing(self):
         self.assertEqual(self.w.focus(slot=3)["kind"], "none")
 

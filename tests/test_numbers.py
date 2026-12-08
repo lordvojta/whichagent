@@ -2,7 +2,7 @@
 
 import unittest
 
-from helpers import World, prompt, stop
+from helpers import World, kinds, notification, prompt, stop
 
 A = "aaaaaaaa-0000-4000-8000-000000000001"
 B = "bbbbbbbb-0000-4000-8000-000000000002"
@@ -88,6 +88,37 @@ class Numbers(unittest.TestCase):
         self.finish(B)
         order = [r["sid"] for r in self.w.board()]
         self.assertEqual(order, [A, B, C])
+
+
+    def test_a_permission_granted_in_the_terminal_frees_its_number_and_banner(self):
+        # Granting a permission inline fires no hook. Claude's status going
+        # from waiting to busy is the only sign that it was answered.
+        self.w.hook(prompt(A))
+        self.w.hook(prompt(B))
+        self.w.advance(1)
+        self.w.claude_status(A, "waiting")
+        self.w.hook(notification(A, "permission_prompt", "Bash: make build"))
+        self.assertEqual(self.w.row(A)["slot"], 1)
+        self.w.advance(2)
+        self.w.claude_status(A, "busy")
+        self.w.advance(1)
+        acts = self.w.hook(stop(B))
+        self.assertIn(("dismiss", A), kinds(acts))
+        self.assertEqual((self.w.row(A)["state"], self.w.row(A)["slot"]), ("working", None))
+        self.assertEqual(self.w.row(B)["slot"], 1)
+
+    def test_a_fresh_finish_is_not_parked_because_an_older_one_went_unanswered(self):
+        # A session woken every hour by a loop finishes again each time. Each
+        # finish is new, so the parking clock starts again from it.
+        self.w.hook(prompt(A))
+        self.w.hook(stop(A))
+        for _ in range(5):
+            self.w.advance(3600)
+            self.w.hook(prompt(A, "<<autonomous-loop-dynamic>>"))
+            self.w.advance(60)
+            self.w.hook(stop(A))
+        r = self.w.row(A)
+        self.assertEqual((r["state"], r["slot"]), ("needs_you", 1))
 
 
 if __name__ == "__main__":

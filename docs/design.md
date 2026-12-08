@@ -19,9 +19,11 @@ it. The tests in `tests/` are the executable version of this page.
 ## Sources of truth
 
 **Claude Code's session list**, `~/.claude/sessions/<pid>.json`, one file per
-running Claude process: `pid`, `sessionId`, `cwd`, `name`, `nameSource`, `status`
-(`busy`, `idle`, `shell`, `waiting`), `statusUpdatedAt`. It decides whether a
-session is alive (its pid is running) and it is the only witness of status
+running Claude process: `pid`, `procStart`, `sessionId`, `cwd`, `name`, `nameSource`,
+`status` (`busy`, `idle`, `shell`, `waiting`), `statusUpdatedAt`. It decides whether
+a session is alive: its pid is running and that process started when `procStart`
+says. A pid alone is not enough, because a crash leaves the file behind and the
+pid is later handed to some other process. It is the only witness of status
 changes that fire no hook: an Esc interrupt and a permission granted in the
 terminal. Claude rewrites a file only when its status changes, so watching the
 folder costs nothing. The format is undocumented; reads check the fields relied
@@ -49,6 +51,15 @@ session is finished. Otherwise the record describes the present. The async hook
 usually lands a few milliseconds after Claude's own status flip for the same
 edge, and both then say the same thing.
 
+**Answered in the terminal.** Granting a permission inline, or pressing Esc on a
+question, fires no hook. When Claude's status moves on from a record that is
+waiting on you, the wait is over: the number is freed and the banner is taken
+down at the next look (the menu bar looks on every status change).
+
+**Hooks in order.** Hooks run in the background and can be processed out of
+order. Each one carries the moment Claude started it, read from the kernel, and
+a Stop that is processed after the next turn has already begun is dropped.
+
 ## Events
 
 | hook | effect |
@@ -71,7 +82,9 @@ report itself several times.
 A number is handed out when a session starts needing you: the lowest free one.
 It is kept while the session waits, and through turns it takes on its own
 (a subagent reporting back) because you still have not answered it. It is freed
-when you answer, when the session ends, or when a finished turn is parked.
+when you answer, when the session ends, or when a finished turn is parked. The
+parking clock starts at the latest finish: a session that keeps finishing again
+by itself (a loop, background results) has not been left alone.
 Numbers are assigned inside `snapshot()` under the state lock and written back,
 so the hook, the board and the menu bar all see the same assignment.
 
