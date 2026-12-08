@@ -1,202 +1,105 @@
-# Agent notification chimes
+# whichagent design
 
-Short tonal chimes for coding-agent lifecycle events. Two axes, so one sound
-under a second tells you two things at once:
+How whichagent decides that a Claude Code session needs you, and how a jump finds
+it. The tests in `tests/` are the executable version of this page.
 
-- **Which agent**, from the instrument.
-- **What happened**, from the melodic shape.
+## Parts
 
-An earlier drill/trap set is kept in `sounds/drill/`. It was built to punch
-through music, which made it percussive and tiring to hear fifty times a day.
-Copy those files back over the ones in `sounds/` to return to it.
-
-## The matrix
-
-| | instrument | home note |
+| part | language | job |
 |---|---|---|
-| claude | marimba | C5 523 Hz |
-| codex | glass bell | G4 392 Hz |
-| opencode | music box | E5 659 Hz |
-| warp | electric piano | A4 440 Hz |
-| default | soft bell | D5 587 Hz |
+| `hooks/whichagent_core.py` | Python | every decision: state, alerts, numbers, where a jump goes |
+| `hooks/whichagent_io.py` | Python | carries decisions out: sound, banner, focus, resume |
+| `whichagent` | Python | the command: hook entry point, board, watch, dash, focus, doctor |
+| `src/agenthud.m` | Objective-C | owns every banner window |
+| `src/agentbar.m` | Objective-C | menu bar count, menu, global hotkeys |
+| `src/hitplay.m` | Objective-C | holds the audio device open so a cue plays in ~1 ms |
+| `integrations/vscode/extension.js` | JavaScript | per window: which terminals it owns; focus and resume requests |
+| `tools/wire_settings.py` | Python | adds and removes whichagent's hook entries in settings.json |
 
-Events, which is the part you actually recognise:
+## Sources of truth
 
-- `done` (~0.98 s) two notes falling a fifth onto the tonic. Resolved.
-- `plan` (~1.06 s) three notes rising, ending on the sixth so it never
-  resolves. Reads as a question, which is what a plan awaiting review is.
-- `input` (~0.85 s) the same note twice. A knock, deliberately not a melody.
+**Claude Code's session list**, `~/.claude/sessions/<pid>.json`, one file per
+running Claude process: `pid`, `sessionId`, `cwd`, `name`, `nameSource`, `status`
+(`busy`, `idle`, `shell`, `waiting`), `statusUpdatedAt`. It decides whether a
+session is alive (its pid is running) and it is the only witness of status
+changes that fire no hook: an Esc interrupt and a permission granted in the
+terminal. Claude rewrites a file only when its status changes, so watching the
+folder costs nothing. The format is undocumented; reads check the fields relied
+on and fall back to the documented `claude agents --json --all` (about 0.2 s).
 
-What keeps them pleasant: additive synthesis with a separate decay per partial
-(bright content fades first, as a real struck bar does), just intonation so
-partials reinforce instead of beating, a few ms of soft attack, a short dark
-reverb tail, everything above 9 kHz rolled off, and a peak of 0.72 rather than
-full scale. Measured against the drill set, energy above 6 kHz fell from 29%
-to under 1%.
+**whichagent's record**, `~/.claude/cache/whichagent/state/<sid>.json`, written
+by the hook. It holds what Claude's list does not:
 
-Regenerate with `python3 sounds/generate-chime.py`, then restart the daemon
-(`sounds/hitplay --stop`) because it caches decoded audio by path.
+| field | meaning |
+|---|---|
+| `turn` | `new`, `running`, `waiting` (question, plan, permission), `stopped`, `background`, `ended` |
+| `reason` | `finished`, `question`, `plan`, `permission` |
+| `detail`, `said` | the question, plan title or permission text; the first line of the last reply |
+| `background` | tasks still in flight when the turn ended |
+| `wait_since` | when it started waiting on you; survives turns the session takes by itself |
+| `slot` | its number |
+| `where` | the terminal app, from what the terminal exported |
+| `updated` | when the hook last wrote |
 
-## Why it is fast
+**Whichever changed more recently wins.** If Claude's status changed after the
+record was written, Claude's status describes the present: `busy` means
+working; `idle` after a `running` or `waiting` record means the turn was
+interrupted; `idle` after `background` means the background work is over and the
+session is finished. Otherwise the record describes the present. The async hook
+usually lands a few milliseconds after Claude's own status flip for the same
+edge, and both then say the same thing.
 
-`afplay` costs a fixed ~800 ms per invocation on this machine no matter how
-short the file is, because it cold starts CoreAudio each time. `ffplay` is
-~350 ms. The old hook then added four to six `osascript` round trips to pause
-Spotify before playing, so a hit landed roughly a second after the moment it was
-reporting.
+## Events
 
-Now `hitplay` runs as a small daemon that keeps an `AVAudioEngine` open with
-every wav preloaded. Firing a hit is one `printf` into a FIFO: about **0.2 ms**,
-and the hook returns in 0.02 s. Music pausing is opt in and off by default,
-because the hits are mixed to sit on top of music, not to replace it.
+| hook | effect |
+|---|---|
+| `SessionStart` | new record; warms the audio daemon |
+| `UserPromptSubmit` | running; banner down. A human prompt also clears the wait and frees the number. Task notifications, messages from other sessions and loop wakeups do not. |
+| `PreToolUse` AskUserQuestion / ExitPlanMode | waiting on a question or plan; alert |
+| `PostToolUse(Failure)` AskUserQuestion / ExitPlanMode | you answered: running, number freed, banner down |
+| `Notification` permission or elicitation | waiting on permission; alert |
+| `Notification` idle_prompt | promotes a `background` pause to finished and alerts; ignored otherwise |
+| `Stop` | with agent-type background tasks or shells in flight: `background`, silent. With none: finished, alert. Around an unanswered question or plan: no change. |
+| `StopFailure` | finished with the error as detail; alert |
+| `SessionEnd` | `ended`; the record stays a week so a click can explain and resume |
 
-## Notification banners
+Subagent events (`agent_id` set) are ignored: they would make one session
+report itself several times.
 
-The hit tells you an agent finished. The banner tells you *which repo* and
-*which kind of finished*:
+## Numbers
 
-    title     acme-web
-    subtitle  Claude Code: plan ready for review
-    message   ~/code/acme-web (main)
-    image     the project favicon or logo, else a generated identicon
+A number is handed out when a session starts needing you: the lowest free one.
+It is kept while the session waits, and through turns it takes on its own
+(a subagent reporting back) because you still have not answered it. It is freed
+when you answer, when the session ends, or when a finished turn is parked.
+Numbers are assigned inside `snapshot()` under the state lock and written back,
+so the hook, the board and the menu bar all see the same assignment.
 
-Posted by `agent-notify.sh`, always fired in the background after the sound, so
-it never adds latency to the hit (the hook still returns in 0.02 s).
+## Jumps
 
-`agent-icon.py` finds the artwork. It looks for the usual committed icons
-(`public/apple-touch-icon.png`, `public/favicon.ico`, `src/app/icon.png`,
-`build/icon.png`, and about twenty more), normalises whatever it finds to a
-128 px png with `sips`, and caches it per repo keyed on the source mtime. A repo
-with no artwork at all gets a deterministic identicon generated from a hash of
-its path, so every project still has a distinct mark.
+`resolve()` returns where a jump should land and never a different session
+than the one asked for.
 
-Two macOS limits worth knowing:
+1. Find the session among Claude's running sessions (by number, id, or most
+   recent ask).
+2. Read its tty from its live pid now. A tty recorded earlier is not used: when
+   a session dies its tty is reused by the next tab.
+3. Work out the app from the record's `where` (bundle id, `TERM_PROGRAM`), or
+   from the process tree for a session no hook has seen yet.
+4. VS Code: find the window whose extension lists that tty, raise the window by
+   its own folder or workspace file, and write a request to that window's file
+   only. Terminal.app: select the tab by tty over AppleScript.
+5. If the session is gone: report it ended. If the same Claude process is still
+   running under a new id (`/clear`), go to its terminal; otherwise offer
+   `claude --resume`.
 
-- **The app icon cannot be changed.** macOS removed that API, so the banner
-  always shows the icon of whichever app posted it. Project artwork goes in
-  `-contentImage`, the image on the right of the banner. `terminal-notifier`'s
-  own `-appIcon` flag is documented as no longer supported for this reason.
-- **Permission is per posting app** and is attributed to the responsible parent
-  process. A helper launched from a restricted parent inherits that restriction
-  and gets denied without a prompt. So delivery is attempted in three steps:
-  `terminal-notifier` directly, then the same tool relaunched through
-  LaunchServices so it becomes its own responsible process, then `osascript`
-  (which posts under Script Editor and cannot carry an image).
+## Cost
 
-### Banners did not work here, and why
-
-On this machine no banner route delivers, including plain `osascript` through
-Script Editor, which exits 0 and shows nothing. That rules out anything
-app-specific and points at a system level block (a Focus mode, or the alert
-style set to None). Check **System Settings > Notifications**.
-
-Two corrections worth recording so nobody repeats them:
-
-- **Notification consent is not in TCC.** `tccutil reset UserNotification <id>`
-  does nothing useful; the suggestion comes from terminal-notifier's own error
-  text and is wrong on macOS 26. Consent lives in `com.apple.ncprefs`, which is
-  only reachable from a process with GUI attribution.
-- **A process without that attribution cannot post, read or reset any of it.**
-  A request from such a process is auto-denied and the denial sticks, which is
-  what happened here on the first attempt.
-
-`sounds/agentnotify.m` and `AgentNotify.app` are a complete, correct
-implementation (UNUserNotificationCenter plus UNNotificationAttachment for the
-project image). They are wired in and will work the moment consent is granted.
-
-### Settings file
-
-`~/.claude/agent-sound.conf` is read by `agent-notify.sh` for every provider,
-because Codex hook commands must be a plain string and opencode spawns without
-a shell, so per-provider env prefixes are fragile. Environment variables still
-win over the file. Point `AGENT_SOUND_CONF` elsewhere, or at `/dev/null`, to
-ignore it.
-
-### Speech, the channel that always works
-
-`AGENT_NOTIFY_SPEAK=1` says "<repo>, <what happened>" after the hit. It needs no
-consent of any kind, so it is the reliable way to get the repo name across when
-banners are blocked. It is on by default in `~/.claude/agent-sound.conf`. Comment out
-`AGENT_NOTIFY_SPEAK=1` there to go back to the hit alone, or set
-`AGENT_NOTIFY_VOICE` to pick a voice (`say -v '?'` lists them).
-
-`warm` never speaks, so opening a session stays silent.
-
-Disable banners and keep the sounds with `AGENT_NOTIFY_DISABLE=1` or
-`AGENT_SOUND_NO_NOTIFY=1`.
-
-## Files
-
-    sounds/generate-drill.py   synthesis, edit here to change the sounds
-    sounds/hitplay.m           low latency player, daemon plus one shot
-    sounds/build.sh            rebuilds hitplay
-    sounds/<provider>-<event>.wav
-    sounds/preview-labelled.wav  spoken labels then each hit, for auditioning
-    hooks/agent-sound.sh       the dispatcher every agent calls
-    hooks/agent-sound-codex.sh Codex Stop wrapper, see below
-    hooks/warp-sound.zsh       Warp shell wrapper, source from ~/.zshrc
-    hooks/agent-notify.sh      posts the banner
-    hooks/agent-icon.py        finds or generates the project image
-
-Regenerate the sounds with `python3 sounds/generate-drill.py`, then
-`sounds/hitplay --stop` so the daemon reloads them.
-
-## Wiring, per provider
-
-**Claude Code** (`~/.claude/settings.json`) is the only one with an exact
-"plan is ready" signal, because presenting a plan is a tool call:
-
-    Stop                        -> done
-    PreToolUse / ExitPlanMode   -> plan
-    Notification                -> input
-    SessionStart                -> warm (opens the audio device early)
-
-`PreToolUse` rather than `PostToolUse`, because PostToolUse fires only after you
-have already approved the plan.
-
-**Codex** (`~/.codex/config.toml`) uses the same event-keyed hook shape. Its only
-plan related tool is `update_plan`, a running TODO tracker that fires many times
-per task, so matching on it would fire the plan hit constantly. Finishing a plan
-in Codex just ends the turn. `agent-sound-codex.sh` therefore reads the Stop
-payload and picks `plan` when the turn ended in Plan mode, falling back to
-`done`. Run with `AGENT_SOUND_LOG_PAYLOAD=1` to dump payloads and refine the
-match. Codex asks you to trust new hooks the first time, so approve them in its
-hooks screen.
-
-**opencode** (`~/.config/opencode/plugin/agent-sound.js`) has no plan event
-either, but `chat.message` carries the agent name and `plan` is a built in
-agent. The plugin remembers the agent per session and picks the hit on
-`session.idle`. `permission.ask` maps to `input`.
-
-**Warp** has no hook surface: its CLI takes no hook flags and `~/.warp/settings.toml`
-only has on/off notification preferences with no custom sound path. The only
-seam is the CLI exiting, so `warp-sound.zsh` wraps the command. Source it from
-`~/.zshrc`, and turn off `play_notification_sound` in Warp's settings if you do
-not want both sounds.
-
-## Adding a provider
-
-Drop `sounds/<name>-done.wav` etc. into the sounds dir and call
-`agent-sound.sh <event> <name>`. Nothing else needs to change: resolution falls
-back through `<provider>-<event>`, `default-<event>`, `<provider>-done`,
-`default-done`, so a new agent makes a sound before you have drawn it one.
-
-To give it a real voice, add an entry to `VOICES` in `generate-drill.py` and
-pick a `bass` engine from `BASSES`.
-
-## Env
-
-    AGENT_SOUND_MUTE=1              play nothing
-    AGENT_SOUND_VOLUME=1            0.0 to 2.0
-    AGENT_SOUND_PROVIDER=claude     override auto detection
-    AGENT_SOUND_DIR                 where the wavs live
-    AGENT_SOUND_NO_DAEMON=1         never start hitplay, always use afplay
-    AGENT_SOUND_DAEMON_IDLE=3600    daemon releases the audio device after this
-    AGENT_SOUND_SUPPRESS_WINDOW=6   seconds a `done` is swallowed after a plan
-                                    or input hit, so ExitPlanMode followed
-                                    immediately by Stop is one sound, not two
-    AGENT_SOUND_PAUSE_MUSIC=1       pause Spotify/Music around the hit (slow)
-    AGENT_SOUND_MIN_VOLUME=n        raise system volume first (slow)
-    AGENT_SOUND_NO_NOTIFY=1         hit only, no banner
-    AGENT_NOTIFY_DISABLE=1          same, honoured by agent-notify.sh itself
-    AGENT_SOUND_<PROVIDER>_<EVENT>  explicit path for one combination
+- Claude Code never waits: every entry is `async`.
+- A hook is one Python process of about 60 ms total, one small JSON write, one
+  `ps` call on alerting events, and a FIFO write each for sound and banner.
+- The menu bar item sleeps until FSEvents reports a change, then runs
+  `whichagent json` once per burst. Timers: the badge age once a minute while
+  something waits, and one wake-up at the next parking deadline.
+- `watch` and `dash` sleep in kqueue and read only bytes appended to the
+  transcripts of running sessions.

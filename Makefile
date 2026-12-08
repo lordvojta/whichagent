@@ -1,4 +1,4 @@
-# whichagent - build the three native helpers.
+# whichagent: build the native helpers, run the tests.
 #
 # No Xcode project and no signing: clang from the Command Line Tools is enough,
 # which is why this ships as build-from-source. A downloaded, unsigned Mach-O
@@ -12,7 +12,7 @@ SRC     := src
 APPDIR  := $(BIN)/AgentNotify.app
 APPBIN  := $(APPDIR)/Contents/MacOS/agentnotify
 
-.PHONY: all clean install check sounds
+.PHONY: all clean install check test sounds
 
 all: $(BIN)/hitplay $(BIN)/agenthud $(BIN)/agentbar $(APPBIN)
 
@@ -66,9 +66,14 @@ sounds:
 	python3 sounds/generate-chime.py
 	@echo "regenerated chimes (requires numpy)"
 
-check: all
+# The decisions: what needs you, numbers, where a jump lands, hook cost,
+# settings wiring. Standard library only.
+test:
+	python3 -m unittest discover -s tests
+
+check: all test
 	@bash -n hooks/*.sh && echo "shell syntax ok"
-	@python3 -m py_compile hooks/agent-icon.py && echo "python syntax ok"
+	@python3 -m py_compile hooks/agent-icon.py hooks/whichagent_core.py hooks/whichagent_io.py tools/wire_settings.py && echo "python syntax ok"
 	@node --check integrations/vscode/extension.js && echo "js syntax ok"
 	@test -x $(BIN)/agenthud && test -x $(BIN)/hitplay && test -x $(BIN)/agentbar && echo "binaries present"
 	@python3 -m py_compile whichagent && echo "cli syntax ok"
